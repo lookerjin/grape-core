@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"strings"
 
 	"github.com/lookerjin/grape-core/agent"
@@ -22,7 +21,15 @@ func (rt *Runtime) toolPermission(ctx context.Context, req *tool.PermissionReque
 	if rt == nil || req == nil {
 		return tool.DenyPermission("missing permission request"), nil
 	}
-	item := frameworkNamed(req.Tool)
+	if st := stateFrom(ctx); st != nil {
+		if st.nativeWriteFailed.Load() {
+			return tool.DenyPermission("native session persistence failed"), nil
+		}
+		if _, direct := req.Tool.(*hostMCPTool); !direct && st.consumeMCPApproval(ctx, req) {
+			return tool.AllowPermission(), nil
+		}
+	}
+	item := req.Tool
 	if t, ok := adapted(item); ok && t.trusted {
 		return tool.AllowPermission(), nil
 	}
@@ -116,31 +123,6 @@ func (rt *Runtime) toolKind(ctx context.Context, item tool.Tool, name string) st
 	default:
 		return "side_effect"
 	}
-}
-
-// v1.12.0 passes its internal NamedTool for ToolSet entries. It exposes no
-// public semantic unwrap. Verify the wrapper type before trusting Original.
-func frameworkNamed(item tool.Tool) tool.Tool {
-	for i := 0; item != nil && i < 4; i++ {
-		value := reflect.ValueOf(item)
-		if value.Kind() != reflect.Ptr || value.IsNil() || value.Elem().Kind() != reflect.Struct {
-			return item
-		}
-		typ := value.Elem().Type()
-		if typ.PkgPath() != "trpc.group/trpc-go/trpc-agent-go/internal/tool" || typ.Name() != "NamedTool" {
-			return item
-		}
-		named, ok := item.(interface{ Original() tool.Tool })
-		if !ok {
-			return item
-		}
-		inner := named.Original()
-		if inner == nil {
-			return item
-		}
-		item = inner
-	}
-	return item
 }
 
 func rejectRawAgentTool(item tool.Tool) error {

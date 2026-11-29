@@ -3,6 +3,7 @@ package trpcruntime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/lookerjin/grape-core/agent"
@@ -80,6 +81,9 @@ func (p *hookPlugin) beforeTool(ctx context.Context, args *tool.BeforeToolArgs) 
 	if args == nil {
 		return nil, nil
 	}
+	if st := stateFrom(ctx); st != nil && st.nativeWriteFailed.Load() {
+		return nil, agent.Wrap(agent.ErrSession, "tool", errors.New("native session persistence failed"))
+	}
 	// Count the attempt before a hook short-circuit or a later denial.
 	if p.rt != nil {
 		if err := p.rt.consumeToolCall(ctx); err != nil {
@@ -132,11 +136,16 @@ func (p *hookPlugin) afterRun(ctx context.Context, args *trpcplugin.AfterRunArgs
 }
 
 func (p *hookPlugin) dispatch(ctx context.Context, eventName, payload string) error {
+	st := stateFrom(ctx)
+	if st != nil && st.native {
+		// Hooks can run commands, including OnEvent before the input append.
+		st.nativeTurnStarted.Store(true)
+	}
 	if p == nil || p.rt == nil || p.rt.hookRunner == nil {
 		return nil
 	}
 	results, err := p.rt.hookRunner.Run(ctx, eventName, p.workspace(ctx), payload)
-	if st := stateFrom(ctx); st != nil {
+	if st != nil {
 		for _, res := range results {
 			if res.Err == "" || res.Blocked {
 				continue

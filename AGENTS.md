@@ -2,8 +2,8 @@
 
 This repository is a single Go module, `github.com/lookerjin/grape-core`. It is an in-process SDK. It does not ship a TUI, desktop app, or network service.
 
-- Go version is `1.27.0` (`go` and `toolchain` in `go.mod`).
-- `trpc-agent-go` and `trpc-agent-go/session/sqlite` stay pinned to `v1.12.0`. Do not depend on `@main` or `@latest`.
+- Go version is `1.27.0` (`go` in `go.mod`).
+- Pin tRPC modules in `go.mod` to compatible tagged releases and verify upgrades through the SDK's caller paths. Do not depend on `@main` or `@latest`, or dispatch on release versions at runtime.
 - Do not copy upstream `replace` directives into this module.
 - Public domain packages (`agent`, `config`, `plugin`, `mcp`, `skill`, `hooks`, `rules`, `memory`, `coding`, `sandbox`) must not import `trpc.group/...`. Adaptation lives in `runtime/trpc`.
 - Reuse tRPC Agent, Runner, Session, Model, Tool, MCP, Skill, Plugin, and CodeExecutor. Do not reimplement those subsystems.

@@ -20,6 +20,13 @@ import (
 type runState struct {
 	user                      string
 	httpClass                 atomic.Pointer[string]
+	modelHTTPStatus           atomic.Int64
+	modelRequestID            atomic.Pointer[string]
+	native                    bool
+	nativeEventLimit          int
+	nativeTurnStarted         atomic.Bool
+	nativeWriteFailed         atomic.Bool
+	approvedMCP               map[mcpPermissionCall]bool
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string

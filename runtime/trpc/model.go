@@ -21,12 +21,14 @@ import (
 
 // countingModel counts GenerateContent calls without changing behavior.
 type countingModel struct {
-	reasoning *model.GenerationConfigPatch
-	inner     model.Model
-	calls     atomic.Int64
-	owner     string
-	caps      *agent.ModelInfo
-	shared    *atomic.Int64
+	reasoning   *model.GenerationConfigPatch
+	inner       model.Model
+	calls       atomic.Int64
+	owner       string
+	caps        *agent.ModelInfo
+	shared      *atomic.Int64
+	nativeOwner string
+	chatGPT     bool
 }
 
 func (m *countingModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
@@ -49,10 +51,21 @@ func (m *countingModel) GenerateContent(ctx context.Context, req *model.Request)
 		req = &copyReq
 	}
 	stateFrom(ctx).noteProjection(ctx, m.Info(), req)
+	if m.nativeOwner != "" {
+		return m.generateResponses(ctx, req)
+	}
 	return m.inner.GenerateContent(ctx, req)
 }
 
 func (m *countingModel) Info() model.Info { return m.inner.Info() }
+
+func (m *countingModel) ProjectProviderData(data *model.ProviderData) (model.Message, error) {
+	projector, ok := m.inner.(model.ProviderDataProjector)
+	if !ok {
+		return model.Message{}, errors.New("selected model cannot project native history")
+	}
+	return projector.ProjectProviderData(data)
+}
 
 func initialModel(cfg config.Config, injected model.Model) *countingModel {
 	if injected == nil {

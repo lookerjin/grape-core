@@ -2,6 +2,7 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -37,9 +38,10 @@ type Scope struct{ App, User string }
 type Protocol string
 
 const (
-	Chat     Protocol = "chat_completions"
-	Messages Protocol = "anthropic_messages"
-	Gemini   Protocol = "gemini_native"
+	Chat      Protocol = "chat_completions"
+	Responses Protocol = "openai_responses"
+	Messages  Protocol = "anthropic_messages"
+	Gemini    Protocol = "gemini_native"
 )
 
 // Provider is a trusted inference destination and wire protocol.
@@ -88,11 +90,12 @@ func (m *MemoryStore) Set(k, v string) error { m.values.Store(k, v); return nil 
 func (m *MemoryStore) Delete(k string) error { m.values.Delete(k); return nil }
 
 type Registry struct {
-	scope Scope
-	db    *sql.DB
-	store Store
-	local bool
-	oauth map[string]OAuthProvider
+	scope   Scope
+	db      *sql.DB
+	store   Store
+	local   bool
+	oauth   map[string]OAuthProvider
+	chatGPT *chatGPTProvider
 }
 type Options struct {
 	Scope             Scope
@@ -100,6 +103,7 @@ type Options struct {
 	Store             Store
 	AllowLoopbackHTTP bool
 	OAuth             []OAuthProvider
+	ChatGPT           *ChatGPTOptions
 }
 
 // Open binds a registry to the already authenticated principal and application.
@@ -135,6 +139,9 @@ func Open(o Options) (*Registry, error) {
  );
  CREATE TABLE IF NOT EXISTS model_observations (
    connection TEXT, model TEXT, observed TEXT, status TEXT, PRIMARY KEY(connection,model)
+ );
+ CREATE TABLE IF NOT EXISTS model_chatgpt_hosts (
+   app TEXT PRIMARY KEY, host TEXT NOT NULL
  );`)
 	if e != nil {
 		db.Close()
@@ -144,6 +151,13 @@ func Open(o Options) (*Registry, error) {
 		o.Store = Keychain{}
 	}
 	r := &Registry{scope: o.Scope, db: db, store: o.Store, local: o.AllowLoopbackHTTP}
+	if o.ChatGPT != nil {
+		r.chatGPT, e = newChatGPTProvider(*o.ChatGPT)
+		if e != nil {
+			db.Close()
+			return nil, e
+		}
+	}
 	r.oauth = map[string]OAuthProvider{}
 	for _, p := range o.OAuth {
 		if err := p.validate(r.local); err != nil {
@@ -176,7 +190,7 @@ func (r *Registry) secretID(id string) string {
 }
 func (r *Registry) add(ctx context.Context, p Provider, label, method, env, secret string) (Connection, error) {
 	var c Connection
-	if p.ID == "" || !validEndpoint(p.Endpoint, r.local) || (p.Protocol != Chat && p.Protocol != Messages && p.Protocol != Gemini) {
+	if p.ID == "" || !validEndpoint(p.Endpoint, r.local) || (p.Protocol != Chat && p.Protocol != Messages && p.Protocol != Gemini && p.Protocol != Responses) {
 		return c, errors.New("invalid inference provider")
 	}
 	c = Connection{ID: uuid.NewString(), Provider: p, Label: label, Method: method}
@@ -286,6 +300,7 @@ type Binding struct {
 	Provider  Provider
 	key       string
 	transport http.RoundTripper
+	chatGPT   bool
 }
 
 func (b Binding) String() string   { return b.Provider.ID + "/" + b.Ref.ModelID }
@@ -293,6 +308,9 @@ func (b Binding) GoString() string { return b.String() }
 
 // APIKey is for a trusted native model constructor only.
 func (b Binding) NativeAPIKey(modelaccess.Native) string { return b.key }
+
+// IsChatGPT identifies the subscription policy associated with this binding.
+func (b Binding) IsChatGPT(modelaccess.Native) bool { return b.chatGPT }
 func (b Binding) Client(modelaccess.Native) *http.Client {
 	return &http.Client{Transport: b.transport, CheckRedirect: rejectRedirect}
 }
@@ -322,7 +340,7 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 	if e != nil {
 		return b, e
 	}
-	if background && c.Method == "oauth" && !c.AllowBackground {
+	if background && (c.Method == chatGPTMethod || c.Method == "oauth" && !c.AllowBackground) {
 		return b, agent.ErrPermissionDenied
 	}
 	if c.Disabled {
@@ -336,11 +354,13 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 		key, e = r.store.Get(r.secretID(c.ID))
 	case "oauth":
 		key, e = r.accessToken(ctx, c)
+	case chatGPTMethod:
+		key, e = r.chatGPTAccess(ctx, c)
 	default:
 		return b, ErrNotConfigured
 	}
 	if e != nil {
-		if errors.Is(e, ErrReauth) || ctx.Err() != nil {
+		if errors.Is(e, ErrReauth) || errors.Is(e, ErrPlanNotAuthorized) || ctx.Err() != nil {
 			return b, e
 		}
 		return b, ErrCredentialUnavailable
@@ -353,14 +373,35 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 		return b, errors.New("invalid stored provider endpoint")
 	}
 	nativeKey := key
-	if c.Method == "oauth" {
+	if c.Method == "oauth" || c.Method == chatGPTMethod {
 		nativeKey = ""
+		key = ""
 	}
-	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
+	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, chatGPT: c.Method == chatGPTMethod, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
 		if q.URL.Scheme != u.Scheme || !strings.EqualFold(q.URL.Host, u.Host) || q.URL.User != nil {
 			return nil, errors.New("credential target mismatch")
 		}
 		q = q.Clone(q.Context())
+		if c.Provider.Protocol == Responses {
+			base := strings.TrimRight(u.EscapedPath(), "/")
+			isInvoke := q.Method == http.MethodPost && q.URL.EscapedPath() == base+"/responses"
+			isCatalog := q.Method == http.MethodGet && q.URL.EscapedPath() == base+"/models"
+			if (!isInvoke && !isCatalog) || q.URL.RawQuery != "" || q.URL.ForceQuery ||
+				(q.Host != "" && !strings.EqualFold(q.Host, u.Host)) {
+				return nil, errors.New("request outside Responses inference scope")
+			}
+			// Discard SDK environment defaults, including arbitrary custom headers.
+			q.Header = make(http.Header)
+			if isInvoke {
+				q.Header.Set("Content-Type", "application/json")
+				if c.Method == chatGPTMethod {
+					q.Header.Set("Accept", "text/event-stream")
+					if err := prepareChatGPTRequest(q); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		if c.Method == "oauth" {
 			base := strings.TrimRight(u.EscapedPath(), "/")
 			p := q.URL.EscapedPath()
@@ -379,8 +420,10 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 			q.Header.Del(name)
 		}
 		switch c.Provider.Protocol {
-		case Chat:
-			q.Header.Set("Authorization", "Bearer "+key)
+		case Chat, Responses:
+			if c.Method != chatGPTMethod {
+				q.Header.Set("Authorization", "Bearer "+key)
+			}
 		case Messages:
 			if c.Method != "oauth" {
 				q.Header.Set("X-Api-Key", key)
@@ -395,6 +438,13 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 			}
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
+		if c.Method == chatGPTMethod {
+			fresh, e := r.chatGPTAccess(q.Context(), c)
+			if e != nil {
+				return nil, e
+			}
+			q.Header.Set("Authorization", "Bearer "+fresh)
+		}
 		res, e := http.DefaultTransport.RoundTrip(q)
 		if e != nil {
 			if q.Context().Err() != nil {
@@ -402,18 +452,40 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 			}
 			return nil, errors.New("model transport unavailable")
 		}
-		// The upstream SDK can include remote error bodies in session events. Keep only status.
+		// The upstream SDK can include remote errors in session events.
+		// Discard the original body and reconstruct only safe SIWC diagnostics.
 		res.Header.Del("X-Grape-Model-Error")
+		if c.Provider.Protocol == Responses && !safeRequestID(res.Header.Get("X-Request-Id")) {
+			res.Header.Del("X-Request-Id")
+		}
 		if res.StatusCode >= 300 {
-			raw, _ := io.ReadAll(io.LimitReader(res.Body, 8192))
+			const maxErrorBytes = 8192
+			raw, readErr := io.ReadAll(io.LimitReader(res.Body, maxErrorBytes))
 			res.Body.Close()
-			var reason struct{ Error struct{ Code string } }
-			_ = json.Unmarshal(raw, &reason)
+			var reason struct{ Error struct{ Code, Param string } }
+			decodeErr := json.Unmarshal(raw, &reason)
+			if c.Method == chatGPTMethod && (readErr != nil || len(raw) == maxErrorBytes || decodeErr != nil) {
+				reason.Error.Code, reason.Error.Param = "", ""
+			}
 			class := httpErrorClass(res.StatusCode, reason.Error.Code)
+			requestID := res.Header.Get("X-Request-Id")
 			res.Body = http.NoBody
 			res.ContentLength = 0
 			res.Header = make(http.Header)
+			if c.Method == chatGPTMethod {
+				specific, code, param := ChatGPTErrorDetails(modelaccess.Native{}, reason.Error.Code, reason.Error.Param)
+				if specific != "" {
+					class = specific
+					data := chatGPTErrorBody(code, param)
+					res.Body = io.NopCloser(bytes.NewReader(data))
+					res.ContentLength = int64(len(data))
+					res.Header.Set("Content-Type", "application/json")
+				}
+			}
 			res.Header.Set("X-Grape-Model-Error", class)
+			if c.Provider.Protocol == Responses && safeRequestID(requestID) {
+				res.Header.Set("X-Request-Id", requestID)
+			}
 			res.Status = fmt.Sprintf("%d %s", res.StatusCode, http.StatusText(res.StatusCode))
 			if c.Method == "oauth" && res.StatusCode == 401 {
 				r.expireToken(q.Context(), c, strings.TrimPrefix(q.Header.Get("Authorization"), "Bearer "))
@@ -452,6 +524,15 @@ func (r *Registry) Default(ctx context.Context, scope Scope) (Ref, error) {
 
 // AllowBackground records the user's explicit grant for hosted OAuth tasks.
 func (r *Registry) AllowBackground(ctx context.Context, id string, allow bool) error {
+	if allow {
+		c, _, err := r.connection(ctx, r.db, id)
+		if err != nil {
+			return err
+		}
+		if c.Method == chatGPTMethod {
+			return agent.ErrPermissionDenied
+		}
+	}
 	res, e := r.db.ExecContext(ctx, "UPDATE model_connections SET background=? WHERE id=? AND app=? AND user=?", allow, id, r.scope.App, r.scope.User)
 	if e != nil {
 		return e

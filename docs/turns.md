@@ -81,7 +81,7 @@ A run snapshots the published sets. New tools become visible to subsequent runs.
 
 A trusted OAuth registration can supply `WithInferenceRoutes(model.InferenceRoutes{Generate: "/tenant/infer", Models: "/account/models", DecodeModels: decoder})`. Both paths are fixed suffixes on the registered inference origin. Codecs receive a bounded catalog body, without credentials. The token transport uses the registered method and path. This separates catalog shape, native inference protocol and token lifecycle. The checked-in fixture exercises PKCE/device grants, renewal, account discovery, streaming, effort and real tool calls against custom routes.
 
-Hugging Face remains the built-in OAuth provider. No new production subscription account was verified. GitHub Models has retired. The documented Copilot SDK runs its own tool loop in the Copilot CLI. Embedding that engine would change Core's execution boundary. Sign in with ChatGPT is deferred by product decision.
+The Registry supports Hugging Face OAuth and opt-in [Sign in with ChatGPT](models.md#sign-in-with-chatgpt). ChatGPT plan usage has local fixture coverage and awaits separately authorized live validation. GitHub Models has retired. The documented Copilot SDK runs its own tool loop in the Copilot CLI. Embedding that engine would change Core's execution boundary.
 
 [GitHub Models status](https://docs.github.com/en/github-models) · [Copilot agent loop](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop)
 

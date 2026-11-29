@@ -293,6 +293,43 @@ type hostMCPTool struct {
 
 func (t hostMCPTool) Declaration() *tool.Declaration { return t.inner.Declaration() }
 
+// CheckPermission keeps Core's policy attached to the trusted adapter when
+// tRPC exposes it under a model-facing ToolSet name.
+func (t *hostMCPTool) CheckPermission(ctx context.Context, req *tool.PermissionRequest) (tool.PermissionDecision, error) {
+	st := stateFrom(ctx)
+	if t.rt == nil || st == nil || req == nil || req.ToolCallID == "" {
+		return tool.DenyPermission("missing MCP permission request"), nil
+	}
+	direct := *req
+	direct.Tool = t
+	decision, err := t.rt.toolPermission(ctx, &direct)
+	if err == nil && decision.Action == tool.PermissionActionAllow {
+		// Both tool and run checks apply. Recognize only a decision made by
+		// this Core-owned adapter, for this invocation and call.
+		invocation, _ := invocationMeta(ctx)
+		call := mcpPermissionCall{invocation, req.ToolCallID, req.ToolName}
+		st.mu.Lock()
+		if st.approvedMCP == nil {
+			st.approvedMCP = make(map[mcpPermissionCall]bool)
+		}
+		st.approvedMCP[call] = true
+		st.mu.Unlock()
+	}
+	return decision, err
+}
+
+type mcpPermissionCall struct{ invocation, id, name string }
+
+func (st *runState) consumeMCPApproval(ctx context.Context, req *tool.PermissionRequest) bool {
+	invocation, _ := invocationMeta(ctx)
+	call := mcpPermissionCall{invocation, req.ToolCallID, req.ToolName}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	allowed := st.approvedMCP[call]
+	delete(st.approvedMCP, call)
+	return allowed
+}
+
 func (t hostMCPTool) Call(ctx context.Context, args []byte) (any, error) {
 	t.set.mu.Lock()
 	if t.set.retired {

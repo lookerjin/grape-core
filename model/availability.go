@@ -18,6 +18,7 @@ import (
 type AccountModel struct {
 	ID, Availability, Source string
 	ObservedAt               time.Time
+	DisplayName              string
 }
 
 // Models lists last observed model selections without contacting the provider.
@@ -58,7 +59,7 @@ func (r *Registry) RecordResult(ctx context.Context, _ modelaccess.Native, ref R
 	return e
 }
 
-// Discover queries the connection's Chat Completions models endpoint, then merges local observations.
+// Discover queries the connection's models endpoint and merges local observations.
 // A provider may advertise models this account cannot invoke.
 func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, error) {
 	b, e := r.resolve(ctx, r.scope, Ref{ConnectionID: id}, false)
@@ -77,7 +78,7 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 		if w.DecodeModels != nil {
 			decode = w.DecodeModels
 		}
-	} else if b.Provider.Protocol != Chat {
+	} else if b.Provider.Protocol != Chat && b.Provider.Protocol != Responses {
 		return nil, errors.New("models endpoint not supported for this protocol")
 	}
 	q, e := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(b.Provider.Endpoint, "/")+route, nil)
@@ -92,12 +93,22 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
+		if class := res.Header.Get("X-Grape-Model-Error"); c.Method == chatGPTMethod && class != "" {
+			return nil, fmt.Errorf("models endpoint: HTTP %d (%s)", res.StatusCode, class)
+		}
 		return nil, fmt.Errorf("models endpoint: HTTP %d", res.StatusCode)
 	}
 	const limit = 8 << 20
 	data, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if e != nil || len(data) > limit {
 		return nil, errors.New("invalid model discovery response")
+	}
+	if c.Method == chatGPTMethod {
+		known, err := r.Models(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return chatGPTModels(data, known)
 	}
 	ids, e := decode(data)
 	if e != nil {

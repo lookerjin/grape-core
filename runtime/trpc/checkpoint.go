@@ -14,7 +14,7 @@ import (
 	sqlitesession "trpc.group/trpc-go/trpc-agent-go/session/sqlite"
 )
 
-// The v1.12.0 SQLite service does not expose an atomic prefix copy or truncate.
+// The SQLite session service does not expose an atomic prefix copy or truncate.
 // Keep boundaries in its database; event bodies stay in its native tables.
 const initTurns = `CREATE TABLE IF NOT EXISTS grape_turns (
 	state_id INTEGER NOT NULL REFERENCES session_states(id) ON DELETE CASCADE,
@@ -64,8 +64,10 @@ func (rt *Runtime) ensureBaseline(ctx context.Context, user, id string) error {
 	return err
 }
 
-func (rt *Runtime) commitTurn(ctx context.Context, user, id, run string) error {
-	res, err := rt.turnDB.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,last_file,state)
+func (rt *Runtime) recordTurn(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user, id, run string) error {
+	res, err := db.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,last_file,state)
 	SELECT s.id,?,(SELECT MAX(id) FROM session_events WHERE `+sessionScope+` AND json_extract(CAST(event AS TEXT),'$.requestID')=?),
 	COALESCE((SELECT MAX(id) FROM session_track_events WHERE `+sessionScope+`),0),COALESCE((SELECT MAX(id) FROM grape_file_changes WHERE state_id=s.id),0),s.state FROM session_states s WHERE `+sessionScope,
 		run, rt.appName, user, id, run, rt.appName, user, id, rt.appName, user, id)
@@ -186,6 +188,10 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 	if err != nil {
 		return "", err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO grape_native_sessions(app_name,user_id,session_id,owner,pending)
+		SELECT app_name,user_id,?,owner,'' FROM grape_native_sessions WHERE `+nativeSessionScope, dest, rt.appName, user, id); err != nil {
+		return "", err
+	}
 	return dest, tx.Commit()
 }
 
@@ -230,6 +236,7 @@ func (rt *Runtime) RewindSession(ctx context.Context, user, id, run string) (err
 		{"DELETE FROM session_summaries WHERE " + sessionScope, []any{rt.appName, user, id}},
 		{"DELETE FROM grape_turns WHERE state_id=(SELECT id FROM session_states WHERE " + sessionScope + ") AND last_event>?", []any{rt.appName, user, id, b.eventID}},
 		{"UPDATE session_states SET state=?,updated_at=? WHERE " + sessionScope, []any{b.state, time.Now().UTC().UnixNano(), rt.appName, user, id}},
+		{"UPDATE grape_native_sessions SET pending='' WHERE " + nativeSessionScope, []any{rt.appName, user, id}},
 	} {
 		if _, err = tx.ExecContext(ctx, step.q, step.args...); err != nil {
 			return err

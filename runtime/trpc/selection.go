@@ -13,11 +13,13 @@ import (
 	"github.com/lookerjin/grape-core/internal/modelaccess"
 	infra "github.com/lookerjin/grape-core/model"
 	openaiopt "github.com/openai/openai-go/option"
+	responsesopt "github.com/openai/openai-go/v3/option"
 	"google.golang.org/genai"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/anthropic"
 	"trpc.group/trpc-go/trpc-agent-go/model/gemini"
 	"trpc.group/trpc-go/trpc-agent-go/model/openai"
+	"trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3/responses"
 )
 
 // Agent factories need a model descriptor before the user has selected an account.
@@ -81,10 +83,20 @@ func (rt *Runtime) selectModel(ctx context.Context, q agent.RunRequest) (model.M
 	endpoint := b.Provider.Endpoint
 	var m model.Model
 	var protocol string
+	var nativeOwner string
+	chatGPT := b.IsChatGPT(modelaccess.Native{})
+	if gen := rt.cfg.Model.Generation; chatGPT && (gen.MaxTokens != nil || gen.Temperature != nil || gen.TopP != nil) {
+		return nil, caps, "", agent.Invalid("model.generation", errors.New("sampling settings are unsupported for ChatGPT plan usage"))
+	}
 	switch b.Provider.Protocol {
 	case infra.Chat:
 		protocol = modelProtocol("openai_compatible", endpoint)
 		m = openai.New(id, openai.WithBaseURL(endpoint), openai.WithAPIKey(k), openai.WithOpenAIOptions(openaiopt.WithHTTPClient(client)))
+	case infra.Responses:
+		protocol = string(infra.Responses)
+		nativeOwner = responsesOwner(b)
+		m = responses.New(id, responses.WithBaseURL(endpoint), responses.WithStore(false),
+			responses.WithOpenAIOptions(responsesopt.WithHTTPClient(client), responsesopt.WithMaxRetries(0)))
 	case infra.Messages:
 		protocol = "anthropic"
 		m = anthropic.New(id, anthropic.WithBaseURL(endpoint), anthropic.WithAPIKey(k), anthropic.WithAnthropicClientOptions(anthropicopt.WithHTTPClient(client)))
@@ -98,7 +110,10 @@ func (rt *Runtime) selectModel(ctx context.Context, q agent.RunRequest) (model.M
 		return nil, caps, "", errors.New("model client initialization failed")
 	}
 	caps = capabilities(m.Info(), protocol, true)
-	return &countingModel{inner: m, owner: b.Ref.ConnectionID, shared: &rt.model.calls, caps: &caps}, caps, k, nil
+	if chatGPT {
+		caps = chatGPTCapabilities(caps)
+	}
+	return &countingModel{inner: m, owner: b.Ref.ConnectionID, shared: &rt.model.calls, caps: &caps, nativeOwner: nativeOwner, chatGPT: chatGPT}, caps, k, nil
 }
 func splitFileID(raw string) (owner, id string) {
 	if tail, ok := strings.CutPrefix(raw, "grape-file/"); ok {
@@ -159,6 +174,9 @@ func (t observedTransport) RoundTrip(q *http.Request) (*http.Response, error) {
 			var class string
 			if res != nil {
 				class = res.Header.Get("X-Grape-Model-Error")
+				if st.native {
+					st.noteModelHTTP(res)
+				}
 			}
 			st.httpClass.Store(&class)
 		}

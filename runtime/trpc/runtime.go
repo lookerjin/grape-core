@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -36,6 +37,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/evolution"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	trpcplugin "trpc.group/trpc-go/trpc-agent-go/plugin"
 	toolcallid "trpc.group/trpc-go/trpc-agent-go/plugin/toolcallid"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -130,6 +132,7 @@ type Runtime struct {
 	lifetime       context.Context
 	cancelLifetime context.CancelFunc
 	turnDB         *sql.DB
+	nativeDB       *sql.DB
 	registry       *infra.Registry
 	extraRoots     map[string]*coding.Directory
 	builtinGrants  map[string][]string
@@ -190,6 +193,14 @@ func New(opts Options) (*Runtime, error) {
 	if opts.ModelRegistry != nil && (opts.Model != nil || opts.FixedAgent != nil || len(opts.TrustedAgents) > 0) {
 		return nil, agent.Invalid("model_registry", fmt.Errorf("account routing requires Core-built agents and models"))
 	}
+	if opts.Model != nil && opts.Model.Info().ProviderDataProtocol != "" {
+		return nil, agent.Invalid("model", errors.New("native history requires a registry connection"))
+	}
+	for _, child := range opts.Subagents {
+		if child.Model != nil && child.Model.Info().ProviderDataProtocol != "" {
+			return nil, agent.Invalid("subagents", errors.New("subagents with native history must inherit the registry connection"))
+		}
+	}
 	cfg := config.Default()
 	if opts.Config != nil {
 		cfg = config.Normalize(*opts.Config)
@@ -219,7 +230,7 @@ func New(opts Options) (*Runtime, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Session.Path), 0o755); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "mkdir", err)
 	}
-	if opts.TurnCheckpoints {
+	if opts.TurnCheckpoints || opts.ModelRegistry != nil {
 		f, e := os.OpenFile(cfg.Session.Path, os.O_CREATE|os.O_RDWR, 0600)
 		if e != nil {
 			return nil, e
@@ -238,7 +249,11 @@ func New(opts Options) (*Runtime, error) {
 		return nil, agent.Wrap(agent.ErrSession, "open sqlite", err)
 	}
 	db.SetMaxOpenConns(1)
-	sessOpts := []sqlitesession.ServiceOpt{sqlitesession.WithEnableAsyncPersist(false)}
+	sessOpts := []sqlitesession.ServiceOpt{
+		sqlitesession.WithEnableAsyncPersist(false),
+		sqlitesession.WithGetSessionHook(loadResponsesHistory),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite),
+	}
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
 	}
@@ -246,6 +261,10 @@ func New(opts Options) (*Runtime, error) {
 	if err != nil {
 		_ = db.Close()
 		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
+	}
+	if _, err := db.Exec(initNativeSessions); err != nil {
+		_ = sessions.Close()
+		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}
 	instruction := opts.Instruction
 	if instruction == "" {
@@ -271,6 +290,7 @@ func New(opts Options) (*Runtime, error) {
 		artifacts: opts.ArtifactService,
 		appName:   appName,
 		sessions:  sessions,
+		nativeDB:  db,
 
 		injectedModel: opts.Model != nil,
 		model:         initialModel(cfg, opts.Model),
@@ -331,9 +351,7 @@ func New(opts Options) (*Runtime, error) {
 	}
 	runnerOpts := []runner.Option{
 		runner.WithSessionService(sessions),
-		// toolcallid canonicalizes tool call ids. llmflow already fills an
-		// empty response id before these callbacks run.
-		runner.WithPlugins(&hookPlugin{rt: rt}, toolcallid.New()),
+		runner.WithPlugins(&hookPlugin{rt: rt}),
 	}
 	for _, d := range rt.definitions {
 		if d.Kind != plugin.KindAgent {
@@ -801,6 +819,12 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	runCtx, cancel := context.WithCancel(ctx)
 	st := newRunState(runID, req.SessionID, req.Mode)
 	st.user = req.UserID
+	nativeOwner := nativeModelOwner(selected)
+	st.native = nativeOwner != ""
+	st.nativeEventLimit = rt.cfg.Session.EventLimit
+	if st.nativeEventLimit <= 0 {
+		st.nativeEventLimit = 1000
+	}
 	st.connectionID = owner
 	st.secrets = rt.secretSnapshot()
 	if key != "" {
@@ -835,6 +859,10 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 			"mode": string(req.Mode),
 		}),
 	}
+	if !st.native {
+		// Native tool results must retain the provider's opaque call IDs.
+		runOpts = append(runOpts, trpcplugin.WithPlugins(toolcallid.New()))
+	}
 	if selected != nil {
 		runOpts = append(runOpts, trpcagent.WithModel(selected))
 	}
@@ -853,6 +881,12 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 			return nil, agent.Wrap(agent.ErrSession, "baseline", err)
 		}
 	}
+	createdBinding, err := rt.beginNativeTurn(runCtx, req.UserID, req.SessionID, nativeOwner, runID)
+	if err != nil {
+		cancel()
+		unlock()
+		return nil, err
+	}
 	events, err := rt.runner.Run(
 		runCtx,
 		req.UserID,
@@ -862,8 +896,17 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	)
 	if err != nil {
 		cancel()
+		err = classifyRunError(err)
+		// Selection and other Runner setup can fail synchronously. Once
+		// persistence or execution starts, only completion or recovery may
+		// clear the reservation.
+		if st.native && events == nil && !st.nativeTurnStarted.Load() {
+			if cleanupErr := rt.abortNativeReservation(runCtx, req.UserID, req.SessionID, nativeOwner, runID, createdBinding); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
 		unlock()
-		return nil, classifyRunError(err)
+		return nil, err
 	}
 	box := newEventBox(256)
 	ch := make(chan agent.Event, 3)
@@ -918,6 +961,8 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 		conv.outputAuthor = rt.fixed.Info().Name
 	}
 	terminal := false
+	selected, _ := ctx.Value(turnModelKey{}).(*countingModel)
+	chatGPT := selected != nil && selected.chatGPT
 	var providerFailure *model.ResponseError
 	modelResponded := false
 	emit := func(evt agent.Event) {
@@ -943,8 +988,17 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 			evt.Kind = agent.EventFailed
 			evt.Payload = agent.MustPayload(agent.TerminalPayload{Status: string(evt.Kind), Reason: agent.ReasonError, Error: "missing, schema-invalid or redacted structured output"})
 		}
-		if evt.Kind == agent.EventCompleted && rt.turnDB != nil {
-			if e := rt.commitTurn(ctx, req.UserID, req.SessionID, runID); e != nil {
+		if evt.Kind == agent.EventCompleted {
+			var err error
+			switch {
+			case st.native && (st.nativeWriteFailed.Load() || !modelResponded):
+				err = errors.New("native model turn is not durable")
+			case st.native:
+				err = rt.completeNativeTurn(ctx, req.UserID, req.SessionID, runID)
+			case rt.turnDB != nil:
+				err = rt.recordTurn(ctx, rt.turnDB, req.UserID, req.SessionID, runID)
+			}
+			if err != nil {
 				evt.Kind = agent.EventFailed
 				evt.Payload = agent.MustPayload(agent.TerminalPayload{Status: string(evt.Kind), Reason: agent.ReasonError, Error: "cannot persist completed turn checkpoint"})
 			}
@@ -961,6 +1015,17 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 					body.Model = req.ModelRef.ModelID
 					if evt.Kind == agent.EventFailed {
 						body.ModelError = class
+						if chatGPT && providerFailure != nil && providerFailure.Code != nil {
+							var param string
+							if providerFailure.Param != nil {
+								param = *providerFailure.Param
+							}
+							_, body.ModelErrorCode, body.ModelErrorParam = infra.ChatGPTErrorDetails(modelaccess.Native{}, *providerFailure.Code, param)
+						}
+						body.ModelHTTPStatus = int(st.modelHTTPStatus.Load())
+						if requestID := st.modelRequestID.Load(); requestID != nil {
+							body.ModelRequestID = *requestID
+						}
 						if st.attachmentMismatch.Load() {
 							body.ModelError = "attachment_scope"
 						}
@@ -1365,6 +1430,9 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	if err != nil {
 		return agent.Wrap(agent.ErrSession, "delete", err)
 	}
+	if _, err := rt.nativeDB.ExecContext(ctx, "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
+		return agent.Wrap(agent.ErrSession, "delete native session", err)
+	}
 	return nil
 }
 
@@ -1465,6 +1533,8 @@ func (h *runHandle) noteResult(evt agent.Event, startCanceled bool) {
 	}
 	h.result = agent.RunStatus{
 		ConnectionID: body.ConnectionID, Model: body.Model, ModelError: body.ModelError,
+		ModelErrorCode: body.ModelErrorCode, ModelErrorParam: body.ModelErrorParam,
+		ModelHTTPStatus: body.ModelHTTPStatus, ModelRequestID: body.ModelRequestID,
 		Status:  body.Status,
 		Error:   body.Error,
 		Reason:  body.Reason,

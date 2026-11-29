@@ -44,6 +44,10 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 	if err != nil {
 		return answer, err
 	}
+	binding, err := rt.readNativeSession(ctx, tx, user, id)
+	if err != nil {
+		return answer, err
+	}
 	// Keep provider attachments and tool call pairs intact. Exclude private child branches.
 	rows, err := tx.QueryContext(ctx, "SELECT event FROM session_events WHERE "+sessionScope+" AND id<=? ORDER BY id", rt.appName, user, id, b.eventID)
 	if err != nil {
@@ -69,6 +73,10 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 			if choice.Message.Role == "" {
 				continue
 			}
+			if choice.Message.ProviderData != nil && binding.owner == "" {
+				rows.Close()
+				return answer, agent.ErrSession
+			}
 			messages = append(messages, choice.Message)
 			size += len(raw)
 			if size > 16<<20 {
@@ -86,9 +94,9 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 		return answer, err
 	}
 	if rt.registry != nil && ref == nil {
-		r, e := rt.registry.Default(ctx, rt.registry.Scope())
-		if e != nil {
-			return answer, e
+		r, err := rt.registry.Default(ctx, rt.registry.Scope())
+		if err != nil {
+			return answer, err
 		}
 		ref = &r
 	}
@@ -101,6 +109,10 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 			return answer, agent.Invalid("model", errors.New("side questions require a model"))
 		}
 		m = rt.model
+	}
+	owner := nativeModelOwner(m)
+	if err := binding.check(owner); err != nil {
+		return answer, err
 	}
 	gen := generationConfig(rt.cfg)
 	gen.Stream = false
@@ -129,6 +141,9 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 			}
 			if r.Error != nil {
 				return agent.SideAnswer{}, agent.ErrModel
+			}
+			if owner != "" && r.IsPartial {
+				continue
 			}
 			if u := publicUsage(r.Usage); u != nil {
 				answer.Usage = u

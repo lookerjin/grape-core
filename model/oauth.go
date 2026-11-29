@@ -231,11 +231,16 @@ type Login struct {
 	registry  *Registry
 	cfg       oauth2.Config
 	verifier  string
-	code      chan string
+	code      chan loginCallback
+	chatGPT   *chatGPTLogin
 	device    *oauth2.DeviceAuthResponse
 	ctx       context.Context
 	cancel    context.CancelFunc
 	used      atomic.Bool
+}
+
+type loginCallback struct {
+	code, clientID string
 }
 
 func (l *Login) Cancel() { l.cancel() }
@@ -247,6 +252,10 @@ func (r *Registry) BeginLogin(parent context.Context, providerID, callback strin
 	if !ok {
 		return nil, ErrNotConfigured
 	}
+	return r.beginBrowserLogin(parent, p, callback, nil)
+}
+
+func (r *Registry) beginBrowserLogin(parent context.Context, p OAuthProvider, callback string, chatGPT *chatGPTLogin) (*Login, error) {
 	u, e := url.Parse(callback)
 	if e != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return nil, errors.New("expected registered IPv4 loopback callback with port and path")
@@ -263,25 +272,30 @@ func (r *Registry) BeginLogin(parent context.Context, providerID, callback strin
 	verifier, state := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
 	authOpts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}
 	nonce := ""
-	if p.verifier != nil {
+	if p.verifier != nil || chatGPT != nil {
 		nonce = oauth2.GenerateVerifier()
 		authOpts = append(authOpts, oidc.Nonce(nonce))
 	}
-	l := &Login{nonce: nonce, provider: p, Challenge: Challenge{URL: cfg.AuthCodeURL(state, authOpts...), Expires: end}, registry: r, cfg: cfg, verifier: verifier, code: make(chan string, 1), ctx: ctx, cancel: cancel}
+	if chatGPT != nil {
+		authOpts = append(authOpts, chatGPT.authorizeOptions()...)
+	}
+	l := &Login{nonce: nonce, provider: p, Challenge: Challenge{URL: cfg.AuthCodeURL(state, authOpts...), Expires: end}, registry: r, cfg: cfg, verifier: verifier, code: make(chan loginCallback, 1), chatGPT: chatGPT, ctx: ctx, cancel: cancel}
+	var received atomic.Bool
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		if q.Method != "GET" || q.Host != u.Host || q.URL.Path != u.Path || subtle.ConstantTimeCompare([]byte(q.URL.Query().Get("state")), []byte(state)) != 1 {
+		query := q.URL.Query()
+		if q.Method != "GET" || q.Host != u.Host || q.URL.Path != u.Path || len(query["state"]) != 1 || subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(state)) != 1 {
 			http.Error(w, "Invalid callback", 400)
 			return
 		}
-		code := q.URL.Query().Get("code")
-		if q.URL.Query().Get("error") != "" {
-			code = ""
+		result := loginCallback{code: query.Get("code"), clientID: query.Get("client_id")}
+		if query.Has("error") || len(query["code"]) != 1 || len(query["client_id"]) > 1 {
+			result = loginCallback{}
 		}
-		select {
-		case l.code <- code:
-		default:
+		if received.CompareAndSwap(false, true) {
+			l.code <- result
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		fmt.Fprint(w, "Authorization received. Return to the application.")
 	})}
 	go func() { <-ctx.Done(); srv.Close(); ln.Close() }()
@@ -334,11 +348,14 @@ func (l *Login) Complete(label string) (Connection, error) {
 		select {
 		case <-ctx.Done():
 			return Connection{}, ctx.Err()
-		case code := <-l.code:
-			if code == "" {
+		case callback := <-l.code:
+			if callback.code == "" {
 				return Connection{}, ErrReauth
 			}
-			t, e = l.cfg.Exchange(ctx, code, oauth2.VerifierOption(l.verifier))
+			if l.chatGPT != nil {
+				return l.completeChatGPT(ctx, label, callback)
+			}
+			t, e = l.cfg.Exchange(ctx, callback.code, oauth2.VerifierOption(l.verifier))
 		}
 	}
 	if e != nil {
@@ -393,6 +410,19 @@ func (r *Registry) CredentialStatus(ctx context.Context, id string) (string, err
 	}
 	if c.Disabled {
 		return "disabled", nil
+	}
+	if c.Method == chatGPTMethod {
+		if r.chatGPT == nil || c.Provider != r.chatGPT.provider.provider {
+			return "reauth_required", nil
+		}
+		saved, err := r.readChatGPT(id)
+		if errors.Is(err, ErrCredentialUnavailable) {
+			return "missing", nil
+		}
+		if err != nil {
+			return "reauth_required", nil
+		}
+		return saved.status(), nil
 	}
 	if c.Method == "environment" {
 		if os.Getenv(env) == "" {

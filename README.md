@@ -1,6 +1,6 @@
 # grape-core
 
-Composable Go agent SDK on [tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go) v1.12.0.
+Composable Go agent SDK on [tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go).
 
 ```go
 import (

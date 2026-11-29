@@ -37,7 +37,7 @@ func (rt *Runtime) modelInfo(i model.Info) agent.ModelInfo {
 	return capabilities(i, modelProtocol(rt.cfg.Model.Provider, rt.cfg.Model.BaseURL), !rt.injectedModel)
 }
 func capabilities(i model.Info, p string, known bool) agent.ModelInfo {
-	multi := known && slices.Contains([]string{"", "openai", "openai_compatible", "gemini", "anthropic"}, p)
+	multi := known && slices.Contains([]string{"", "openai", "openai_compatible", "gemini", "anthropic", string(infra.Responses)}, p)
 
 	effort, budget := reasoningSupport(p, i.Name, known)
 	return agent.ModelInfo{ReasoningEffortSupport: effort, ThinkingBudgetSupport: budget, Name: i.Name, ContextWindow: i.ContextWindow, Provider: p, KnownAdapter: known, Multipart: multi, JSONSchema: multi && p != "anthropic"}
@@ -50,6 +50,8 @@ func ConnectionModelInfo(c infra.Connection, name string) agent.ModelInfo {
 	switch c.Provider.Protocol {
 	case infra.Chat:
 		protocol = modelProtocol("openai_compatible", c.Provider.Endpoint)
+	case infra.Responses:
+		protocol = string(infra.Responses)
 	case infra.Messages:
 		protocol = "anthropic"
 	case infra.Gemini:
@@ -57,5 +59,15 @@ func ConnectionModelInfo(c infra.Connection, name string) agent.ModelInfo {
 	default:
 		return capabilities(unboundModel{name}.Info(), "unknown", false)
 	}
-	return capabilities(unboundModel{name}.Info(), protocol, true)
+	caps := capabilities(unboundModel{name}.Info(), protocol, true)
+	if c.Provider.Protocol == infra.Responses && c.UsesChatGPTPlan() {
+		return chatGPTCapabilities(caps)
+	}
+	return caps
+}
+
+func chatGPTCapabilities(caps agent.ModelInfo) agent.ModelInfo {
+	caps.Multipart, caps.JSONSchema = false, false
+	caps.ReasoningEffortSupport, caps.ThinkingBudgetSupport = "", ""
+	return caps
 }
