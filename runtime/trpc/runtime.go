@@ -33,7 +33,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent/extension/goal"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/artifact"
-	"trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/evolution"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -70,6 +69,14 @@ type SubagentSpec struct {
 // Options configures a Runtime. Model, when set, replaces the configured
 // provider. Tests and the offline example inject a mock model here.
 type Options struct {
+	// StartupContext bounds extension initialization during New. The caller
+	// still owns each run's context after construction.
+	StartupContext context.Context
+	// DisableExtensions suppresses configured MCP, skill, rule and plugin
+	// loading, including per-run rule loading and dynamic MCP changes.
+	// It does not set workspace permissions or disable caller-injected tools.
+	DisableExtensions bool
+
 	// TurnCheckpoints records completed conversation boundaries for fork, rewind and side questions.
 	TurnCheckpoints         bool
 	ModelRegistry           *infra.Registry
@@ -87,6 +94,9 @@ type Options struct {
 	Platform      string
 	External      sandbox.Backend
 	PluginManager *plugin.Manager
+	// PluginChange supplies a prepared candidate view in place of persisted
+	// installs. The caller commits it before publishing the new Runtime.
+	PluginChange *plugin.Change
 	// PluginTools grants named, policy-checked tools to each "plugin/agent" key.
 	PluginTools map[string][]ToolSpec
 	// FixedAgent replaces the grape agent. The caller controls that
@@ -125,53 +135,54 @@ type Options struct {
 // It owns the SQLite session service it opens. Close releases that database
 // and the runner. A caller-supplied model is not closed.
 type Runtime struct {
-	mcpOp          sync.Mutex
-	mcpMu          sync.RWMutex
-	secretMu       sync.RWMutex
-	mcpVersion     uint64
-	lifetime       context.Context
-	cancelLifetime context.CancelFunc
-	turnDB         *sql.DB
-	nativeDB       *sql.DB
-	registry       *infra.Registry
-	extraRoots     map[string]*coding.Directory
-	builtinGrants  map[string][]string
-	namedModels    map[string]bool
-	profileUnsafe  bool
-	artifacts      artifact.Service
-	cfg            config.Config
-	appName        string
-	runner         runner.Runner
-	sessions       *sqlitesession.Service
-	injectedModel  bool
-	model          *countingModel
-	exec           *commandExecutor
-	tools          []tool.Tool
-	specs          []ToolSpec
-	skillRoots     []string
-	ruleText       string
-	ruleSources    []rules.Source
-	globalRules    string
-	hookRunner     *hooks.Runner
-	pluginHooks    []hooks.Spec
-	mcpServers     []mcp.Server
-	resolved       plugin.Resolved
-	definitions    []plugin.Definition
-	pluginTools    map[string][]tool.Tool
-	fixed          trpcagent.Agent
-	subagents      []SubagentSpec
-	trustedTools   []tool.Tool
-	evolution      evolution.Service
-	mcpSets        []tool.ToolSet
-	mcpStatus      []mcp.Status
-	decider        agent.Decider
-	grantedHooks   []hooks.Spec
-	reject         bool
-	journal        *journal.Writer
-	secrets        []string
-	maxField       int
-	instruction    string
-	nested         map[string]map[string]struct{}
+	mcpOp             sync.Mutex
+	mcpMu             sync.RWMutex
+	secretMu          sync.RWMutex
+	mcpVersion        uint64
+	lifetime          context.Context
+	cancelLifetime    context.CancelFunc
+	turnDB            *sql.DB
+	nativeDB          *sql.DB
+	registry          *infra.Registry
+	extraRoots        map[string]*coding.Directory
+	builtinGrants     map[string][]string
+	namedModels       map[string]bool
+	profileUnsafe     bool
+	artifacts         artifact.Service
+	cfg               config.Config
+	appName           string
+	runner            runner.Runner
+	sessions          *originSessionService
+	injectedModel     bool
+	disableExtensions bool
+	model             *countingModel
+	exec              *commandExecutor
+	tools             []tool.Tool
+	specs             []ToolSpec
+	skillRoots        []string
+	ruleText          string
+	ruleSources       []rules.Source
+	globalRules       string
+	hookRunner        *hooks.Runner
+	pluginHooks       []hooks.Spec
+	mcpServers        []mcp.Server
+	resolved          plugin.Resolved
+	definitions       []plugin.Definition
+	pluginTools       map[string][]tool.Tool
+	fixed             trpcagent.Agent
+	subagents         []SubagentSpec
+	trustedTools      []tool.Tool
+	evolution         evolution.Service
+	mcpSets           []tool.ToolSet
+	mcpStatus         []mcp.Status
+	decider           agent.Decider
+	grantedHooks      []hooks.Spec
+	reject            bool
+	journal           *journal.Writer
+	secrets           []string
+	maxField          int
+	instruction       string
+	nested            map[string]map[string]struct{}
 
 	mu    sync.Mutex
 	locks map[sessionKey]*countedLock
@@ -181,15 +192,24 @@ type Runtime struct {
 	active   map[*runHandle]struct{}
 	taskHost *TaskHost
 	starting sync.WaitGroup
+	running  sync.WaitGroup
 	skills   trpcskill.Repository
 
 	closed    bool
 	closeOnce sync.Once
 	closeErr  error
+	closeDone chan struct{}
 }
 
 // New validates options, opens SQLite, and builds a tRPC runner.
-func New(opts Options) (*Runtime, error) {
+func New(opts Options) (_ *Runtime, resultErr error) {
+	startup := opts.StartupContext
+	if startup == nil {
+		startup = context.Background()
+	}
+	if err := startup.Err(); err != nil {
+		return nil, err
+	}
 	if opts.ModelRegistry != nil && (opts.Model != nil || opts.FixedAgent != nil || len(opts.TrustedAgents) > 0) {
 		return nil, agent.Invalid("model_registry", fmt.Errorf("account routing requires Core-built agents and models"))
 	}
@@ -244,28 +264,6 @@ func New(opts Options) (*Runtime, error) {
 			return nil, ce
 		}
 	}
-	db, err := sql.Open("sqlite3", cfg.Session.Path+"?_busy_timeout=5000&_foreign_keys=on")
-	if err != nil {
-		return nil, agent.Wrap(agent.ErrSession, "open sqlite", err)
-	}
-	db.SetMaxOpenConns(1)
-	sessOpts := []sqlitesession.ServiceOpt{
-		sqlitesession.WithEnableAsyncPersist(false),
-		sqlitesession.WithGetSessionHook(loadResponsesHistory),
-		sqlitesession.WithAppendEventHook(observeResponsesWrite),
-	}
-	if cfg.Session.EventLimit > 0 {
-		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
-	}
-	sessions, err := sqlitesession.NewService(db, sessOpts...)
-	if err != nil {
-		_ = db.Close()
-		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
-	}
-	if _, err := db.Exec(initNativeSessions); err != nil {
-		_ = sessions.Close()
-		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
-	}
 	instruction := opts.Instruction
 	if instruction == "" {
 		instruction = "You are grape-core, a local assistant. Use tools only when they are provided. Never claim that a command ran unless a tool result says so. Do not stage, commit, push, reset, or clean git state."
@@ -278,19 +276,22 @@ func New(opts Options) (*Runtime, error) {
 		}
 	}
 	if opts.ModelRegistry != nil && opts.ModelRegistry.Scope().App != appName {
-		sessions.Close()
 		return nil, agent.Invalid("app_name", fmt.Errorf("registry application mismatch"))
 	}
 	if opts.ArtifactService == nil && cfg.Artifacts.Enabled {
-		opts.ArtifactService = inmemory.NewService()
+		opts.ArtifactService = NewMemoryArtifactService()
+	}
+	db, err := sql.Open("sqlite3", cfg.Session.Path+"?_busy_timeout=5000&_foreign_keys=on")
+	if err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "open sqlite", err)
 	}
 	rt := &Runtime{
-		registry:  opts.ModelRegistry,
-		cfg:       cfg,
-		artifacts: opts.ArtifactService,
-		appName:   appName,
-		sessions:  sessions,
-		nativeDB:  db,
+		disableExtensions: opts.DisableExtensions,
+		registry:          opts.ModelRegistry,
+		cfg:               cfg,
+		artifacts:         opts.ArtifactService,
+		appName:           appName,
+		nativeDB:          db,
 
 		injectedModel: opts.Model != nil,
 		model:         initialModel(cfg, opts.Model),
@@ -309,26 +310,44 @@ func New(opts Options) (*Runtime, error) {
 		subagents:     cloneSpecs(opts.Subagents),
 		nested:        nestedReadIndex(opts.NestedReads),
 	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, rt.releaseResources())
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	sessOpts := []sqlitesession.ServiceOpt{
+		sqlitesession.WithEnableAsyncPersist(false),
+		sqlitesession.WithGetSessionHook(loadResponsesHistory),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite),
+	}
+	if cfg.Session.EventLimit > 0 {
+		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
+	}
+	sessions, err := sqlitesession.NewService(db, sessOpts...)
+	if err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
+	}
+	rt.sessions = &originSessionService{sessions}
+	if _, err := db.ExecContext(startup, initNativeSessions); err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
+	}
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
 	if opts.TurnCheckpoints {
-		if _, err := db.Exec(initTurns + ";" + initRecovery); err != nil {
-			sessions.Close()
+		if _, err := db.ExecContext(startup, initTurns+";"+initRecovery); err != nil {
 			return nil, err
 		}
 		rt.turnDB = db
 	}
 	rt.profileUnsafe = opts.FixedAgent != nil || len(opts.TrustedAgents) > 0 || opaqueTools(opts.Subagents, opts.ToolSpecs) || !cfg.KnowledgeOnly()
 	if err := rt.prepareModels(opts.Model != nil); err != nil {
-		sessions.Close()
 		return nil, err
 	}
 	if err := rt.prepareSurface(opts.TrustedAgents); err != nil {
-		_ = sessions.Close()
 		return nil, err
 	}
 	if cfg.Evolution.Enabled {
 		if err := os.MkdirAll(cfg.Evolution.Root, 0o755); err != nil {
-			_ = sessions.Close()
 			return nil, err
 		}
 		eopts := []evolution.Option{
@@ -345,12 +364,19 @@ func New(opts Options) (*Runtime, error) {
 		}
 		rt.evolution = evolution.NewService(reviewerModel, eopts...)
 	}
-	if err := rt.collectExtensions(opts.PluginManager, dataDir, opts.PluginTools); err != nil {
-		_ = sessions.Close()
-		return nil, err
+	if !rt.disableExtensions {
+		var listPlugins func() ([]plugin.Record, error)
+		if opts.PluginChange != nil {
+			listPlugins = opts.PluginChange.List
+		} else if opts.PluginManager != nil {
+			listPlugins = opts.PluginManager.List
+		}
+		if err := rt.collectExtensions(listPlugins, dataDir, opts.PluginTools); err != nil {
+			return nil, err
+		}
 	}
 	runnerOpts := []runner.Option{
-		runner.WithSessionService(sessions),
+		runner.WithSessionService(rt.sessions),
 		runner.WithPlugins(&hookPlugin{rt: rt}),
 	}
 	for _, d := range rt.definitions {
@@ -387,25 +413,20 @@ func New(opts Options) (*Runtime, error) {
 		r = runner.NewRunnerWithAgentFactory(appName, "grape", rt.agentFactory, runnerOpts...)
 	}
 	rt.runner = r
-	if err := rt.openMCP(context.Background()); err != nil {
-		_ = r.Close()
-		_ = sessions.Close()
+	if err := rt.openMCP(startup); err != nil {
 		return nil, err
 	}
 	if cfg.Journal.Enabled {
 		jw, err := journal.Open(cfg.Journal.Path, cfg.Journal.MaxFieldBytes, rt.secrets)
 		if err != nil {
-			_ = r.Close()
-			_ = sessions.Close()
-			for _, set := range rt.mcpSets {
-				_ = set.Close()
-			}
 			return nil, agent.Wrap(agent.ErrInvalidConfig, "journal", err)
 		}
 		rt.journal = jw
 	}
 	if err := rt.openExtraRoots(); err != nil {
-		rt.Close()
+		return nil, err
+	}
+	if err := startup.Err(); err != nil {
 		return nil, err
 	}
 	return rt, nil
@@ -759,6 +780,16 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	rt.starting.Add(1)
 	rt.mu.Unlock()
 	defer rt.starting.Done()
+	ctx, cancelStart := context.WithCancel(ctx)
+	stopLifetimeWatch := context.AfterFunc(rt.lifetime, cancelStart)
+	launched := false
+	defer func() {
+		if !launched {
+			stopLifetimeWatch()
+			cancelStart()
+		}
+	}()
+
 	workspace := req.Workspace
 	if workspace == "" {
 		workspace = rt.cfg.Workspace.Root
@@ -938,7 +969,14 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 		close(ch)
 		rt.untrack(h)
 	}()
-	go func() { defer cancel(); rt.forward(runCtx, req, runID, st, events, box, h, unlock) }()
+	launched = true
+	rt.running.Go(func() {
+		defer cancelStart()
+		defer stopLifetimeWatch()
+		rt.forward(runCtx, req, runID, st, events, box, h, unlock)
+		cancel()
+		st.waitTools()
+	})
 	return h, nil
 }
 
@@ -1393,30 +1431,35 @@ func (rt *Runtime) lockSession(ctx context.Context, user, session string) (func(
 	}
 }
 
-// ListSessions returns session metadata for a user.
-func (rt *Runtime) ListSessions(ctx context.Context, userID string) ([]agent.SessionInfo, error) {
-	list, err := rt.sessions.ListSessions(ctx, session.UserKey{AppName: rt.appName, UserID: userID}, session.WithListSessionOnlyMeta())
-	if err != nil {
-		return nil, agent.Wrap(agent.ErrSession, "list", err)
+// beginSessionOperation registers callers that use the session database or
+// recovery resources outside a Runner turn. Cancellation stops new work;
+// callers can still finish an already committed change before releasing done.
+func (rt *Runtime) beginSessionOperation(ctx context.Context) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	out := make([]agent.SessionInfo, 0, len(list))
-	for _, sess := range list {
-		if sess == nil {
-			continue
-		}
-		out = append(out, agent.SessionInfo{
-			ID:        sess.ID,
-			UserID:    sess.UserID,
-			AppName:   sess.AppName,
-			CreatedAt: sess.CreatedAt,
-			UpdatedAt: sess.UpdatedAt,
-		})
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.closed {
+		return nil, nil, agent.Invalid("session", errors.New("runtime is closed"))
 	}
-	return out, nil
+	rt.starting.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(rt.lifetime, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		rt.starting.Done()
+	}, nil
 }
 
 // DeleteSession removes one session.
 func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) error {
+	ctx, done, err := rt.beginSessionOperation(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	unlock, err := rt.lockSession(ctx, userID, sessionID)
 	if err != nil {
 		return err
@@ -1430,7 +1473,7 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	if err != nil {
 		return agent.Wrap(agent.ErrSession, "delete", err)
 	}
-	if _, err := rt.nativeDB.ExecContext(ctx, "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
+	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete native session", err)
 	}
 	return nil
@@ -1452,7 +1495,8 @@ func (rt *Runtime) MCPStatus() []mcp.Status {
 	return out
 }
 
-// Close releases the runner and the SQLite service.
+// Close stops accepting work, cancels active operations, and releases owned
+// resources. If shutdown is still in progress, a later Close can observe its result.
 func (rt *Runtime) Close() error {
 	if rt == nil {
 		return nil
@@ -1460,44 +1504,62 @@ func (rt *Runtime) Close() error {
 	rt.closeOnce.Do(func() {
 		rt.mu.Lock()
 		rt.closed = true
+		rt.closeDone = make(chan struct{})
 		if rt.cancelLifetime != nil {
 			rt.cancelLifetime()
 		}
 		host := rt.taskHost
 		rt.mu.Unlock()
-		rt.starting.Wait()
 		if host != nil {
-			host.Close()
+			host.beginClose()
 		}
-		rt.stopPumps()
-		if rt.runner != nil {
-			rt.closeErr = rt.runner.Close()
-		}
-		if rt.evolution != nil {
-			if err := rt.evolution.Close(); err != nil && rt.closeErr == nil {
-				rt.closeErr = err
+		go func() {
+			defer close(rt.closeDone)
+			rt.starting.Wait()
+			rt.stopPumps()
+			if host != nil {
+				<-host.done
+				rt.closeErr = host.Err()
 			}
-		}
-		for _, dir := range rt.extraRoots {
-			dir.Close()
-		}
-		if rt.sessions != nil {
-			if err := rt.sessions.Close(); err != nil && rt.closeErr == nil {
-				rt.closeErr = err
-			}
-		}
-		for _, set := range rt.mcpSets {
-			if err := set.Close(); err != nil && rt.closeErr == nil {
-				rt.closeErr = err
-			}
-		}
-		if rt.exec != nil {
-			if err := rt.exec.closeSkillExecutors(); err != nil && rt.closeErr == nil {
-				rt.closeErr = err
-			}
-		}
+			rt.running.Wait()
+			rt.closeErr = errors.Join(rt.closeErr, rt.releaseResources())
+		}()
 	})
-	return rt.closeErr
+	select {
+	case <-rt.closeDone:
+		return rt.closeErr
+	case <-time.After(taskGoroutineWait):
+		return agent.ErrShutdownIncomplete
+	}
+}
+
+// releaseResources also handles a partially constructed instance. Services and
+// tool sets published here are owned by Core; the Registry and supplied model are borrowed.
+func (rt *Runtime) releaseResources() (err error) {
+	if rt.cancelLifetime != nil {
+		rt.cancelLifetime()
+	}
+	if rt.runner != nil {
+		err = errors.Join(err, rt.runner.Close())
+	}
+	if rt.evolution != nil {
+		err = errors.Join(err, rt.evolution.Close())
+	}
+	for _, set := range rt.mcpSets {
+		err = errors.Join(err, set.Close())
+	}
+	if rt.exec != nil {
+		err = errors.Join(err, rt.exec.closeSkillExecutors())
+	}
+	for _, dir := range rt.extraRoots {
+		err = errors.Join(err, dir.Close())
+	}
+	if rt.sessions != nil {
+		err = errors.Join(err, rt.sessions.Close())
+	} else if rt.nativeDB != nil {
+		err = errors.Join(err, rt.nativeDB.Close())
+	}
+	return err
 }
 
 type runHandle struct {

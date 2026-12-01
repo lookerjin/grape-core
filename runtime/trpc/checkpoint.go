@@ -106,6 +106,11 @@ func (rt *Runtime) boundary(ctx context.Context, tx *sql.Tx, user, id, run strin
 
 // Checkpoints lists the original baseline, when known, followed by successful turn boundaries.
 func (rt *Runtime) Checkpoints(ctx context.Context, user, id string) ([]agent.TurnCheckpoint, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer done()
 	if err := rt.checkpointScope(user, id); err != nil {
 		return nil, err
 	}
@@ -128,6 +133,11 @@ func (rt *Runtime) Checkpoints(ctx context.Context, user, id string) ([]agent.Tu
 
 // ForkSession creates a new session from a baseline or completed turn in one SQLite transaction.
 func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (string, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return "", e
+	}
+	defer done()
 	if err := rt.checkpointScope(user, id); err != nil {
 		return "", err
 	}
@@ -150,6 +160,10 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 		return "", err
 	}
 	state.ID = dest
+	if state.State == nil {
+		state.State = make(session.StateMap)
+	}
+	state.State[sessionOriginKey] = []byte(foregroundOrigin)
 	// Native event windows filter on the session creation epoch. Preserve
 	// that epoch together with the original event timestamps and IDs.
 	state.UpdatedAt = now
@@ -197,6 +211,11 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 
 // RewindSession atomically restores conversation state. It does not edit workspace files.
 func (rt *Runtime) RewindSession(ctx context.Context, user, id, run string) (err error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return e
+	}
+	defer done()
 	if err := rt.checkpointScope(user, id); err != nil {
 		return err
 	}

@@ -21,6 +21,8 @@ my-plugin/
 
 ### Executable Markdown
 
+An embedder replacing a live Runtime can use `Manager.PrepareChange` and pass its candidate through `Options.PluginChange`. Construct the Runtime, commit the change, then publish the Runtime. Commit checks the same install store for intervening writes. Uninstall commits removal from the install records and returns bundle cleanup for the caller to run after the previous Runtime releases it.
+
 The runtime snapshots enabled definitions after resolving conflicts. Use `rt.Definitions()` to obtain their owner, kind, name, description, instruction, requested tools and named arguments. The optional `plugins.enabled` list further filters manager-enabled installs. Plain Markdown supplies just the instruction. Optional YAML front matter is delimited by lines containing `---`. An explicit name must match the filename stem. Unknown fields, invalid names, duplicate or unused parameters and missing tool grants fail runtime construction. The size limit is 64 KiB per definition.
 
 An `agents/analyst.md` can contain:

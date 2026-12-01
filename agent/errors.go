@@ -13,6 +13,8 @@ var (
 	ErrModel              = errors.New("model error")
 	ErrTool               = errors.New("tool error")
 	ErrSession            = errors.New("session error")
+	ErrSessionNotFound    = errors.New("session not found")
+	ErrShutdownIncomplete = errors.New("runtime shutdown is still in progress")
 	ErrPlugin             = errors.New("plugin error")
 )
 

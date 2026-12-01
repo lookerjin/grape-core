@@ -312,3 +312,56 @@ func TestCommandWholeArgumentsAreLiteral(t *testing.T) {
 		t.Fatalf("render %q hint %q: %v", got, d.ArgumentHint, err)
 	}
 }
+
+func TestPreparedUninstallProtectsNewerInstall(t *testing.T) {
+	root := t.TempDir()
+	mgr, err := NewManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	writePlugin(t, source, "fixture")
+	record, err := mgr.InstallLocal(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := mgr.PrepareChange(record.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Enable(record.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Commit(); err == nil {
+		t.Fatal("stale candidate replaced a newer enable")
+	}
+	if got, err := mgr.Inspect(record.Name); err != nil || !got.Enabled {
+		t.Fatalf("newer metadata was lost: %v %v", got, err)
+	}
+
+	current, err := mgr.PrepareChange(record.Name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reclaim, err := current.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(root, record.Name, ".claude-plugin", "plugin.json")
+	if _, err := os.Stat(bundle); err != nil {
+		t.Fatalf("old bundle disappeared before runtime cleanup: %v", err)
+	}
+	if _, err := other.InstallLocal(source); err != nil {
+		t.Fatal(err)
+	}
+	if err := reclaim(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bundle); err != nil {
+		t.Fatalf("cleanup removed a reinstalled bundle: %v", err)
+	}
+}

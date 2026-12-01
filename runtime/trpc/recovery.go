@@ -224,6 +224,11 @@ func (rt *Runtime) restorePlan(ctx context.Context, user, id, run string) (agent
 
 // PreviewFiles reads the current workspace and makes no changes.
 func (rt *Runtime) PreviewFiles(ctx context.Context, user, id, run string) (agent.FileRestorePlan, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return agent.FileRestorePlan{}, e
+	}
+	defer done()
 	p, _, e := rt.restorePlan(ctx, user, id, run)
 	return p, e
 }
@@ -244,6 +249,11 @@ func (rt *Runtime) beginRecovery(ctx context.Context, user, id, run, kind string
 // RestoreFiles applies a confirmed preview. It rechecks every path and saves
 // the current image durably before changing the workspace.
 func (rt *Runtime) RestoreFiles(ctx context.Context, user, id, run, digest string) (r agent.RecoveryRecord, err error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return r, e
+	}
+	defer done()
 	if e := rt.checkpointScope(user, id); e != nil {
 		return r, e
 	}
@@ -309,7 +319,7 @@ func (rt *Runtime) RestoreFiles(ctx context.Context, user, id, run, digest strin
 					return fmt.Errorf("%s changed since preview", f.Path)
 				}
 				count++
-				return rt.markRestored(ctx, user, id, run, f)
+				return rt.markRestored(context.WithoutCancel(ctx), user, id, run, f)
 			}
 			if actual.Digest() != f.Expected {
 				return fmt.Errorf("%s changed since preview", f.Path)
@@ -325,6 +335,9 @@ func (rt *Runtime) RestoreFiles(ctx context.Context, user, id, run, digest strin
 				}
 			}
 			if e != nil {
+				return e
+			}
+			if e = ctx.Err(); e != nil {
 				return e
 			}
 			if e = d.ReplaceImage(f.Path, f.Expected, f.image); e != nil {
@@ -343,6 +356,11 @@ func (rt *Runtime) RestoreFiles(ctx context.Context, user, id, run, digest strin
 // Recoveries reports context and file results independently. Pending after a
 // process interruption means inspect the files and backups before retrying.
 func (rt *Runtime) Recoveries(ctx context.Context, user, id string) ([]agent.RecoveryRecord, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer done()
 	if e := rt.checkpointScope(user, id); e != nil {
 		return nil, e
 	}
@@ -366,12 +384,17 @@ func (rt *Runtime) Recoveries(ctx context.Context, user, id string) ([]agent.Rec
 
 // RecoveryBackup returns the pre-restore image for an exact session, operation and path.
 func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, path string) (coding.FileImage, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return coding.FileImage{}, e
+	}
+	defer done()
 	var image coding.FileImage
 	if e := rt.checkpointScope(user, id); e != nil {
 		return image, e
 	}
 	var raw []byte
-	e := rt.turnDB.QueryRowContext(ctx, "SELECT b.image FROM grape_backups b JOIN grape_recoveries r ON r.id=b.op JOIN session_states s ON s.id=r.state_id WHERE s."+sessionScope+" AND b.op=? AND b.root=? AND b.path=?", rt.appName, user, id, op, root, path).Scan(&raw)
+	e = rt.turnDB.QueryRowContext(ctx, "SELECT b.image FROM grape_backups b JOIN grape_recoveries r ON r.id=b.op JOIN session_states s ON s.id=r.state_id WHERE s."+sessionScope+" AND b.op=? AND b.root=? AND b.path=?", rt.appName, user, id, op, root, path).Scan(&raw)
 	if e != nil {
 		return image, e
 	}
@@ -410,6 +433,11 @@ func (rt *Runtime) markRestored(ctx context.Context, user, id, run string, f res
 
 // PreviewFile returns the current and proposed file images for a product diff.
 func (rt *Runtime) PreviewFile(ctx context.Context, user, id, run, root, path string) (current, target coding.FileImage, err error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return current, target, e
+	}
+	defer done()
 	_, files, e := rt.restorePlan(ctx, user, id, run)
 	if e != nil {
 		return current, target, e
@@ -430,6 +458,11 @@ func (rt *Runtime) PreviewFile(ctx context.Context, user, id, run, root, path st
 
 // RecoveryBackups enumerates paths even after a crash interrupted RestoreFiles.
 func (rt *Runtime) RecoveryBackups(ctx context.Context, user, id, op string) ([]agent.BackupInfo, error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer done()
 	if e := rt.checkpointScope(user, id); e != nil {
 		return nil, e
 	}

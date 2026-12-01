@@ -2,6 +2,7 @@ package trpcruntime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,8 +49,18 @@ func serversFromConfig(cfg config.Config) ([]mcp.Server, error) {
 	return out, nil
 }
 
-func (rt *Runtime) openMCP(ctx context.Context) error {
+func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 	var sets []tool.ToolSet
+	defer func() {
+		if resultErr != nil {
+			for _, opened := range sets {
+				resultErr = errors.Join(resultErr, opened.Close())
+			}
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, server := range rt.mcpServers {
 		if !server.Enabled {
 			rt.mcpStatus = append(rt.mcpStatus, mcp.Status{
@@ -66,15 +77,15 @@ func (rt *Runtime) openMCP(ctx context.Context) error {
 		}
 		set, err := rt.dialMCP(ctx, server)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			redacted := redactDetail(err.Error(), rt.secrets)
 			rt.mcpStatus = append(rt.mcpStatus, mcp.Status{
 				Name: server.Name, Transport: transportOf(server), State: "failed",
 				Detail: redacted, Isolation: isolationOf(server),
 			})
 			if rt.cfg.MCP.Strict {
-				for _, opened := range sets {
-					_ = opened.Close()
-				}
 				return fmt.Errorf("%s", redacted)
 			}
 			continue
@@ -85,6 +96,9 @@ func (rt *Runtime) openMCP(ctx context.Context) error {
 			Name: server.Name, Transport: transportOf(server), State: "connected",
 			Isolation: isolationOf(server), Tools: names, Version: 1,
 		})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	rt.mcpVersion = 1
 	rt.mcpSets = sets

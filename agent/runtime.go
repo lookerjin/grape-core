@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -92,6 +93,9 @@ type SessionRelease struct {
 	AcceptConcurrentTools bool
 }
 
+// ErrTaskNotOwned means the task has no active handle on the requested host.
+var ErrTaskNotOwned = errors.New("task is no longer active here or is owned by another process")
+
 // TaskInterrupted is the error stored when a task was still running at
 // process restart. Compare this value; do not match the text by hand.
 const TaskInterrupted = "interrupted by previous runtime restart"
@@ -99,6 +103,7 @@ const TaskInterrupted = "interrupted by previous runtime restart"
 // Task is a background task whose lifetime is owned by a TaskHost, not by
 // the caller context that requested it.
 type Task struct {
+	AppName   string    `json:"app_name,omitempty"`
 	ID        string    `json:"id"`
 	SessionID string    `json:"session_id"`
 	UserID    string    `json:"user_id"`

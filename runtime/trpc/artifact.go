@@ -12,7 +12,15 @@ import (
 
 	"github.com/lookerjin/grape-core/agent"
 	native "trpc.group/trpc-go/trpc-agent-go/artifact"
+	"trpc.group/trpc-go/trpc-agent-go/artifact/inmemory"
 )
+
+// ArtifactService is the backend accepted by Options.ArtifactService.
+type ArtifactService = native.Service
+
+// NewMemoryArtifactService creates a process-local backend an embedder can share
+// across runtimes. Each runtime still binds its own app, user and session scope.
+func NewMemoryArtifactService() ArtifactService { return inmemory.NewService() }
 
 func validSegment(s string) bool {
 	return s != "" && len(s) <= 255 && utf8.ValidString(s) && s != "." && s != ".." && !strings.ContainsAny(s, "/\\:") && strings.IndexFunc(s, unicode.IsControl) < 0

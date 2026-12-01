@@ -147,6 +147,10 @@ func Open(o Options) (*Registry, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = ensureDefaultRevision(db); e != nil {
+		db.Close()
+		return nil, e
+	}
 	if o.Store == nil {
 		o.Store = Keychain{}
 	}
@@ -175,6 +179,27 @@ func Open(o Options) (*Registry, error) {
 
 	return r, nil
 }
+
+// Run schema upgrades with the same SQLite writer serialization as defaults.
+func ensureDefaultRevision(db *sql.DB) error {
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info('model_defaults') WHERE name='revision')").Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE model_defaults ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (r *Registry) Scope() Scope { return r.scope }
 func (r *Registry) Close() error { return r.db.Close() }
 func validEndpoint(raw string, local bool) bool {
@@ -285,7 +310,7 @@ func (r *Registry) Remove(ctx context.Context, id string) error {
 	if _, e = tx.ExecContext(ctx, "DELETE FROM model_observations WHERE connection=?", id); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM model_defaults WHERE connection=?", id); e != nil {
+	if _, e = tx.ExecContext(ctx, "UPDATE model_defaults SET connection=NULL, model=NULL WHERE connection=?", id); e != nil {
 		return e
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM model_connections WHERE id=?", id); e != nil {
@@ -500,7 +525,10 @@ func (r *Registry) SetDefault(ctx context.Context, ref Ref) error {
 	if ref.ModelID == "" {
 		return ErrNotConfigured
 	}
-	res, e := r.db.ExecContext(ctx, `INSERT OR REPLACE INTO model_defaults SELECT app,user,id,? FROM model_connections WHERE app=? AND user=? AND id=? AND disabled=0`, ref.ModelID, r.scope.App, r.scope.User, ref.ConnectionID)
+	res, e := r.db.ExecContext(ctx, `INSERT INTO model_defaults (app,user,connection,model,revision)
+		SELECT app,user,id,?,1 FROM model_connections WHERE app=? AND user=? AND id=? AND disabled=0
+		ON CONFLICT(app,user) DO UPDATE SET connection=excluded.connection,model=excluded.model,revision=model_defaults.revision+1`,
+		ref.ModelID, r.scope.App, r.scope.User, ref.ConnectionID)
 	if e != nil {
 		return e
 	}
@@ -510,16 +538,44 @@ func (r *Registry) SetDefault(ctx context.Context, ref Ref) error {
 	}
 	return e
 }
+
+// AdoptDefault imports a legacy ordinary selection only for a scope with no
+// Registry default history. An existing default wins over the imported value.
+func (r *Registry) AdoptDefault(ctx context.Context, ref Ref) error {
+	if ref.ModelID == "" {
+		return ErrNotConfigured
+	}
+	_, err := r.db.ExecContext(ctx, `INSERT INTO model_defaults (app,user,connection,model,revision)
+		SELECT app,user,id,?,1 FROM model_connections WHERE app=? AND user=? AND id=? AND method<>?
+		ON CONFLICT(app,user) DO UPDATE SET revision=1 WHERE model_defaults.revision=0`,
+		ref.ModelID, r.scope.App, r.scope.User, ref.ConnectionID, chatGPTMethod)
+	return err
+}
+
 func (r *Registry) Default(ctx context.Context, scope Scope) (Ref, error) {
+	ref, _, err := r.DefaultSnapshot(ctx, scope)
+	if err == nil && ref.ConnectionID == "" {
+		err = ErrNotConfigured
+	}
+	return ref, err
+}
+
+// DefaultSnapshot reads the current usable default and the revision of the
+// last explicit default selection together. The revision survives removal
+// or disabling, so a product can detect when a default superseded an override.
+func (r *Registry) DefaultSnapshot(ctx context.Context, scope Scope) (Ref, int64, error) {
 	var ref Ref
+	var revision int64
 	if scope != r.scope {
-		return ref, ErrNotConfigured
+		return ref, revision, ErrNotConfigured
 	}
-	e := r.db.QueryRowContext(ctx, `SELECT d.connection,d.model FROM model_defaults d JOIN model_connections c ON c.id=d.connection AND c.app=d.app AND c.user=d.user WHERE d.app=? AND d.user=? AND c.disabled=0`, scope.App, scope.User).Scan(&ref.ConnectionID, &ref.ModelID)
-	if errors.Is(e, sql.ErrNoRows) {
-		return ref, ErrNotConfigured
+	err := r.db.QueryRowContext(ctx, `SELECT COALESCE(c.id,''), CASE WHEN c.id IS NULL THEN '' ELSE d.model END, d.revision
+		FROM model_defaults d LEFT JOIN model_connections c ON c.id=d.connection AND c.app=d.app AND c.user=d.user AND c.disabled=0
+		WHERE d.app=? AND d.user=?`, scope.App, scope.User).Scan(&ref.ConnectionID, &ref.ModelID, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
 	}
-	return ref, e
+	return ref, revision, err
 }
 
 // AllowBackground records the user's explicit grant for hosted OAuth tasks.

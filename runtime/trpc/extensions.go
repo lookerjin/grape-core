@@ -18,7 +18,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-func (rt *Runtime) collectExtensions(mgr *plugin.Manager, dataDir string, grants map[string][]ToolSpec) error {
+func (rt *Runtime) collectExtensions(listPlugins func() ([]plugin.Record, error), dataDir string, grants map[string][]ToolSpec) error {
 	configured, err := serversFromConfig(rt.cfg)
 	if err != nil {
 		return err
@@ -31,8 +31,8 @@ func (rt *Runtime) collectExtensions(mgr *plugin.Manager, dataDir string, grants
 		}
 		rt.skillRoots = append(rt.skillRoots, path)
 	}
-	if mgr != nil {
-		records, err := mgr.List()
+	if listPlugins != nil {
+		records, err := listPlugins()
 		if err != nil {
 			return err
 		}
@@ -193,6 +193,9 @@ func hookAllowed(allow []string, name string) bool {
 }
 
 func (rt *Runtime) ruleTextFor(workspace string) (string, error) {
+	if rt.disableExtensions {
+		return "", nil
+	}
 	sources := []rules.Source{{Name: "global", Path: rt.globalRules}}
 	sources = append(sources, rt.ruleSources...)
 	if workspace != "" {

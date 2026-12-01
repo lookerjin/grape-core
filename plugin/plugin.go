@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -120,12 +122,16 @@ func (m *Manager) List() ([]Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	return listRecords(state), nil
+}
+
+func listRecords(state map[string]Record) []Record {
 	out := make([]Record, 0, len(state))
 	for _, rec := range state {
 		out = append(out, rec)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	slices.SortFunc(out, func(a, b Record) int { return cmp.Compare(a.Name, b.Name) })
+	return out
 }
 
 // Inspect returns one installed record.
@@ -148,34 +154,25 @@ func (m *Manager) Enable(name string) error { return m.setEnabled(name, true) }
 func (m *Manager) Disable(name string) error { return m.setEnabled(name, false) }
 
 func (m *Manager) setEnabled(name string, enabled bool) error {
-	state, err := m.load()
+	change, err := m.PrepareChange(name, &enabled)
 	if err != nil {
 		return err
 	}
-	rec, ok := state[name]
-	if !ok {
-		return fmt.Errorf("plugin %q is not installed", name)
-	}
-	rec.Enabled = enabled
-	state[name] = rec
-	return m.store(state)
+	_, err = change.Commit()
+	return err
 }
 
-// Uninstall removes an installed plugin and its record.
+// Uninstall removes the installed record and then reclaims its bundle.
 func (m *Manager) Uninstall(name string) error {
-	state, err := m.load()
+	change, err := m.PrepareChange(name, nil)
 	if err != nil {
 		return err
 	}
-	rec, ok := state[name]
-	if !ok {
-		return fmt.Errorf("plugin %q is not installed", name)
-	}
-	if err := os.RemoveAll(filepath.Join(m.root, rec.Name)); err != nil {
+	cleanup, err := change.Commit()
+	if err != nil {
 		return err
 	}
-	delete(state, name)
-	return m.store(state)
+	return cleanup()
 }
 
 // Resolve returns enabled plugins. policy is error, earliest, or latest.
@@ -264,6 +261,15 @@ func (m *Manager) installTree(src, sourceLabel, revision string) (*Record, error
 	if err != nil {
 		return nil, err
 	}
+	lock, err := m.lockWrites()
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	state, err := m.load()
+	if err != nil {
+		return nil, err
+	}
 	final := filepath.Join(m.root, manifest.Name)
 	backup := final + ".bak"
 	_ = os.RemoveAll(backup)
@@ -274,14 +280,16 @@ func (m *Manager) installTree(src, sourceLabel, revision string) (*Record, error
 			return nil, err
 		}
 	}
-	if err := os.Rename(staging, final); err != nil {
+	restore := func() error {
 		if hadFinal {
-			_ = os.Rename(backup, final)
+			return os.Rename(backup, final)
 		}
-		return nil, err
+		return nil
+	}
+	if err := os.Rename(staging, final); err != nil {
+		return nil, errors.Join(err, restore())
 	}
 	committed = true
-	_ = os.RemoveAll(backup)
 	rec := Record{
 		Name:        manifest.Name,
 		Version:     manifest.Version,
@@ -289,24 +297,15 @@ func (m *Manager) installTree(src, sourceLabel, revision string) (*Record, error
 		Source:      sourceLabel,
 		Revision:    revision,
 		Fingerprint: sum,
-		Enabled:     false,
+		Enabled:     state[manifest.Name].Enabled,
 		Components:  rewritePaths(components, staging, final),
 		InstalledAt: time.Now().UTC(),
 	}
-	state, err := m.load()
-	if err != nil {
-		_ = os.RemoveAll(final)
-		return nil, err
-	}
-	if prev, ok := state[rec.Name]; ok {
-		rec.Enabled = prev.Enabled
-	}
 	state[rec.Name] = rec
 	if err := m.store(state); err != nil {
-		delete(state, rec.Name)
-		_ = os.RemoveAll(final)
-		return nil, err
+		return nil, errors.Join(err, os.RemoveAll(final), restore())
 	}
+	_ = os.RemoveAll(backup)
 	return &rec, nil
 }
 

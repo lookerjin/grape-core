@@ -63,7 +63,10 @@ func Within(root, rel string) (string, error) {
 }
 
 func cleanRel(rel string) (string, error) {
-	rel = strings.TrimSpace(rel)
+	return cleanPath(strings.TrimSpace(rel))
+}
+
+func cleanPath(rel string) (string, error) {
 	if rel == "" || rel == "." {
 		return ".", nil
 	}
@@ -124,7 +127,13 @@ func ReadLimited(root, rel string, lim ReadLimit) (string, error) {
 }
 
 func (r *Directory) ReadLimited(rel string, lim ReadLimit) (string, error) {
-	rel, err := cleanRel(rel)
+	return r.ReadPathLimited(strings.TrimSpace(rel), lim)
+}
+
+// ReadPathLimited is ReadLimited for a literal path already obtained from
+// a structured source, such as Git. Whitespace is preserved in filenames.
+func (r *Directory) ReadPathLimited(rel string, lim ReadLimit) (string, error) {
+	rel, err := cleanPath(rel)
 	if err != nil {
 		return "", err
 	}

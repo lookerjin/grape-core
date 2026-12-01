@@ -17,13 +17,18 @@ func (rt *Runtime) SessionHistory(ctx context.Context, userID, sessionID string,
 	if eventLimit < 0 {
 		return nil, agent.Invalid("eventLimit", fmt.Errorf("must be non-negative"))
 	}
+	ctx, done, err := rt.beginSessionOperation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	key := session.Key{AppName: rt.appName, UserID: userID, SessionID: sessionID}
 	sess, err := rt.sessions.GetSession(ctx, key, session.WithEventNum(eventLimit))
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "history", err)
 	}
 	if sess == nil {
-		return nil, agent.Wrap(agent.ErrSession, "history", fmt.Errorf("session not found"))
+		return nil, agent.Wrap(agent.ErrSession, "history", agent.ErrSessionNotFound)
 	}
 	out := []agent.HistoryMessage{}
 	secrets := rt.secretSnapshot()

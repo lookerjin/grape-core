@@ -36,6 +36,9 @@ func (rt *Runtime) RemoveMCP(ctx context.Context, name string) error {
 }
 
 func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server, restart bool) error {
+	if rt.disableExtensions {
+		return agent.ErrPermissionDenied
+	}
 	rt.mcpOp.Lock()
 	defer rt.mcpOp.Unlock()
 	rt.mu.Lock()

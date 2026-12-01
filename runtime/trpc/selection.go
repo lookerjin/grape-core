@@ -69,7 +69,7 @@ func (rt *Runtime) selectModel(ctx context.Context, q agent.RunRequest) (model.M
 		return nil, caps, "", agent.Invalid("model_ref", infra.ErrNotConfigured)
 	}
 	resolve := rt.registry.Resolve
-	if bg, _ := ctx.Value(backgroundModelKey{}).(bool); bg || rt.evolution != nil {
+	if id, _ := ctx.Value(hostedTaskKey{}).(string); id != "" || rt.evolution != nil {
 		resolve = rt.registry.ResolveBackground
 	}
 	b, e := resolve(ctx, infra.Scope{App: rt.appName, User: q.UserID}, *q.ModelRef)
