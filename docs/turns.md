@@ -23,7 +23,7 @@ When available, `Event.Usage` carries provider totals and positive cache-read, c
 
 ## Conversation boundaries
 
-Set `trpcruntime.Options{TurnCheckpoints: true}` with a private SQLite session database. Before a new session's first validated Run enters the Runner, Core persists its native empty-conversation state as a baseline. Successful turns then record their native state and event/track high-water marks. This requires the pinned SQLite v1.12.0 schema and synchronous persistence. Only one Runtime may write a particular session at a time. The session lock coordinates runs within that Runtime. Separately opened processes can read persisted data after shutdown.
+Set `trpcruntime.Options{TurnCheckpoints: true}` with a private SQLite session database. Before a new session's first validated Run enters the Runner, Core persists its native empty-conversation state as a baseline. Successful turns then record their native state and event/track high-water marks. This requires the pinned SQLite v1.13.0 schema and synchronous persistence. Only one Runtime may write a particular session at a time. The session lock coordinates runs within that Runtime. Separately opened processes can read persisted data after shutdown.
 
 | Operation | API and behavior |
 | --- | --- |

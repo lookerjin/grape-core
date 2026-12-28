@@ -1,6 +1,6 @@
 # Architecture
 
-grape-core is one Go module, `github.com/lookerjin/grape-core`, pinned to Go 1.27.0 and tRPC-Agent-Go v1.12.0 (`trpc-agent-go` and `trpc-agent-go/session/sqlite`).
+grape-core is one Go module, `github.com/lookerjin/grape-core`, pinned to Go 1.27.0 and tRPC-Agent-Go v1.13.0 (`trpc-agent-go`, `trpc-agent-go/model/anthropic`, `trpc-agent-go/model/gemini`, `trpc-agent-go/model/openai/sdkv3`, and `trpc-agent-go/session/sqlite`) with `trpc-mcp-go` v0.0.21.
 
 Public packages do not import `trpc.group/...`:
 

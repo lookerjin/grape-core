@@ -14,9 +14,9 @@ Managed mode on Linux uses tRPC bubblewrap. The preflight runs `/bin/true` insid
 
 A managed command inherits the core shell environment (`PATH`, `HOME`, `LANG`, `TERM`, and the other startup variables), not the full host environment. Names that look like secrets are removed. `sandbox.env_allow` replaces that list. `HOME` inside the sandbox is the workspace home, not the host home.
 
-`FilesystemIsolation` is false for this profile. trpc-agent-go v1.12.0 `WorkspaceWriteProfile` starts bubblewrap with `--ro-bind / /` and then adds a writable bind for the workspace grant. A managed command can still `cat` an ordinary file outside the workspace. Writes outside that grant are denied.
+`FilesystemIsolation` is false for this profile. trpc-agent-go v1.13.0 `WorkspaceWriteProfile` starts bubblewrap with `--ro-bind / /` and then adds a writable bind for the workspace grant. A managed command can still `cat` an ordinary file outside the workspace. Writes outside that grant are denied.
 
-Existing sensitive paths are passed to `PermissionProfile.WithNoAccessPaths`, which the Linux backend enforces with deny-read masks (`tmpfs` mode `000` for directories, a mask file for regular files). `WithNoAccessGlobs` is used only for workspace-relative patterns in `sandbox.deny_read`; v1.12.0 rejects absolute globs. `Capabilities.SensitivePathsMasked` lists the paths that existed and were masked. `FilesystemIsolation` stays false because the rest of the host remains readable.
+Existing sensitive paths are passed to `PermissionProfile.WithNoAccessPaths`, which the Linux backend enforces with deny-read masks (`tmpfs` mode `000` for directories, a mask file for regular files). `WithNoAccessGlobs` is used only for workspace-relative patterns in `sandbox.deny_read`; v1.13.0 rejects absolute globs. `Capabilities.SensitivePathsMasked` lists the paths that existed and were masked. `FilesystemIsolation` stays false because the rest of the host remains readable.
 
 The default list, used when `sandbox.deny_read_mode` is `add`, is the following paths under the user home when they exist:
 
