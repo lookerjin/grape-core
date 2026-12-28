@@ -197,6 +197,11 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 		if err != nil {
 			return "", err
 		}
+		if part.table == "session_events" {
+			if err := rt.indexSessionEventsTx(ctx, tx, user, dest); err != nil {
+				return "", err
+			}
+		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,state,parent_session,parent_run) VALUES(?,?,?,?,?,?,?)`, sid, run, last[0], last[1], raw, id, run)
 	if err != nil {
@@ -250,6 +255,7 @@ func (rt *Runtime) RewindSession(ctx context.Context, user, id, run string) (err
 		q    string
 		args []any
 	}{
+		{"DELETE FROM grape_history_search_fts WHERE docid IN (SELECT id FROM session_events WHERE " + sessionScope + " AND id>?)", []any{rt.appName, user, id, b.eventID}},
 		{"DELETE FROM session_events WHERE " + sessionScope + " AND id>?", []any{rt.appName, user, id, b.eventID}},
 		{"DELETE FROM session_track_events WHERE " + sessionScope + " AND id>?", []any{rt.appName, user, id, b.trackID}},
 		{"DELETE FROM session_summaries WHERE " + sessionScope, []any{rt.appName, user, id}},

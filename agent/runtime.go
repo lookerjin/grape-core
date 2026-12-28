@@ -121,6 +121,52 @@ type SessionHistoryReader interface {
 	SessionHistory(ctx context.Context, userID, sessionID string, eventLimit int) ([]HistoryMessage, error)
 }
 
+// MaxSessionSearchLimit bounds the maximum results returned per search page.
+const MaxSessionSearchLimit = 100
+
+// MaxSessionSearchQueryBytes bounds the raw search query length in bytes.
+const MaxSessionSearchQueryBytes = 1024
+
+// MaxSessionSearchSnippetBytes bounds the redacted match snippet length in bytes.
+const MaxSessionSearchSnippetBytes = 256
+
+// SessionSearchOptions controls scoped full-text search across persisted user
+// and assistant message text. Limit defaults to 20 when zero and must not
+// exceed MaxSessionSearchLimit. SessionID optionally restricts search to one
+// session. Cursor continues from a previous SessionSearchPage.NextCursor.
+type SessionSearchOptions struct {
+	Query     string `json:"query"`
+	SessionID string `json:"session_id,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
+}
+
+// SessionSearchMatch identifies one matched public user or assistant message
+// with its session ID, stable event anchor, and bounded redacted snippet.
+type SessionSearchMatch struct {
+	SessionID string    `json:"session_id"`
+	EventID   string    `json:"event_id"`
+	Choice    int       `json:"choice,omitempty"`
+	Role      string    `json:"role"`
+	Author    string    `json:"author,omitempty"`
+	Time      time.Time `json:"time,omitempty"`
+	Snippet   string    `json:"snippet"`
+}
+
+// SessionSearchPage is one bounded page of session search matches ordered by
+// persisted event time descending, then persisted event row ID descending.
+type SessionSearchPage struct {
+	Matches    []SessionSearchMatch `json:"matches"`
+	NextCursor string               `json:"next_cursor,omitempty"`
+	HasMore    bool                 `json:"has_more"`
+}
+
+// SessionSearcher is an optional read-only capability of a Runtime for scoped
+// full-text search over persisted public user and assistant text.
+type SessionSearcher interface {
+	SearchSessions(ctx context.Context, userID string, opts SessionSearchOptions) (SessionSearchPage, error)
+}
+
 // HistoryMessage is a persisted conversation message in chronological order.
 type HistoryMessage struct {
 	Attachments []AttachmentInfo  `json:"attachments,omitempty"`

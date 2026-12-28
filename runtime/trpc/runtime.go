@@ -319,7 +319,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	sessOpts := []sqlitesession.ServiceOpt{
 		sqlitesession.WithEnableAsyncPersist(false),
 		sqlitesession.WithGetSessionHook(loadResponsesHistory),
-		sqlitesession.WithAppendEventHook(observeResponsesWrite),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.indexAppendedEvent),
 	}
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
@@ -331,6 +331,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	rt.sessions = &originSessionService{sessions}
 	if _, err := db.ExecContext(startup, initNativeSessions); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
+	}
+	if _, err := db.ExecContext(startup, initHistorySearch); err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "history search", err)
 	}
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
 	if opts.TurnCheckpoints {
@@ -1475,6 +1478,9 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	}
 	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete native session", err)
+	}
+	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_history_search_fts WHERE docid IN (SELECT id FROM session_events WHERE "+nativeSessionScope+")", rt.appName, userID, sessionID); err != nil {
+		return agent.Wrap(agent.ErrSession, "delete search index", err)
 	}
 	return nil
 }

@@ -7,8 +7,20 @@ import (
 
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/internal/redact"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
+
+func choiceText(msg model.Message) string {
+	var text strings.Builder
+	text.WriteString(msg.Content)
+	for _, part := range msg.ContentParts {
+		if part.Text != nil {
+			text.WriteString(*part.Text)
+		}
+	}
+	return text.String()
+}
 
 var _ agent.SessionHistoryReader = (*Runtime)(nil)
 
@@ -42,14 +54,7 @@ func (rt *Runtime) SessionHistory(ctx context.Context, userID, sessionID string,
 			if msg.Role == "" {
 				continue
 			}
-			var text strings.Builder
-			text.WriteString(msg.Content)
-			for _, part := range msg.ContentParts {
-				if part.Text != nil {
-					text.WriteString(*part.Text)
-				}
-			}
-			row := agent.HistoryMessage{EventID: evt.ID, Time: evt.Timestamp, Author: clean(evt.Author), Role: string(msg.Role), Text: clean(text.String()), ToolID: clean(msg.ToolID), ToolName: clean(msg.ToolName)}
+			row := agent.HistoryMessage{EventID: evt.ID, Time: evt.Timestamp, Author: clean(evt.Author), Role: string(msg.Role), Text: clean(choiceText(msg)), ToolID: clean(msg.ToolID), ToolName: clean(msg.ToolName)}
 			if msg.Role == "user" {
 				for i, p := range msg.ContentParts {
 					if a, ok := attachmentPart(p); ok {
