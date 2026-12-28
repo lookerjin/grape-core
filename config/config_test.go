@@ -181,3 +181,60 @@ func TestNilBudgetDefaultsAndExplicitZeroStaysUnlimited(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionSummaryConfigDefaultsAndValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Context.Summary.Enabled {
+		t.Fatal("summary should default off")
+	}
+	if cfg.Context.Summary.KeepRecentTurns == nil || *cfg.Context.Summary.KeepRecentTurns != 1 {
+		t.Fatalf("keep_recent_turns default=%v", cfg.Context.Summary.KeepRecentTurns)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "summary.yaml")
+	body := `
+context:
+  summary:
+    enabled: true
+    keep_recent_turns: 0
+    max_words: 120
+    prompt: "Keep under {max_summary_words} words:\n{conversation_text}"
+    system_prompt: "Be concise."
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Context.Summary.Enabled || loaded.Context.Summary.KeepRecentTurns == nil || *loaded.Context.Summary.KeepRecentTurns != 0 || loaded.Context.Summary.MaxWords != 120 {
+		t.Fatalf("loaded=%+v", loaded.Context.Summary)
+	}
+
+	cases := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"negative keep_recent_turns", func(c *Config) { c.Context.Summary.KeepRecentTurns = Int(-1) }},
+		{"negative max_words", func(c *Config) { c.Context.Summary.MaxWords = -1 }},
+		{"prompt missing conversation_text", func(c *Config) { c.Context.Summary.Prompt = "Summarize this." }},
+		{"system_prompt has conversation_text", func(c *Config) { c.Context.Summary.SystemPrompt = "{conversation_text}" }},
+		{"system_prompt has previous_summary", func(c *Config) { c.Context.Summary.SystemPrompt = "{previous_summary}" }},
+		{"max_words with custom prompt missing placeholder", func(c *Config) {
+			c.Context.Summary.MaxWords = 50
+			c.Context.Summary.Prompt = "{conversation_text}"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mod(&c)
+			err := c.Validate()
+			if err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+				t.Fatalf("expected invalid config error, got %v", err)
+			}
+		})
+	}
+}
