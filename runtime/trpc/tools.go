@@ -26,6 +26,9 @@ type runState struct {
 	nativeEventLimit          int
 	nativeTurnStarted         atomic.Bool
 	nativeWriteFailed         atomic.Bool
+	taskID                    string
+	taskCapture               *taskInputCapture
+	inputCaptured             atomic.Bool
 	approvedMCP               map[mcpPermissionCall]bool
 	attachmentMismatch        atomic.Bool
 	connectionID              string
