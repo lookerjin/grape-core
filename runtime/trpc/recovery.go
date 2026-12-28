@@ -3,6 +3,7 @@ package trpcruntime
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,18 +18,62 @@ import (
 )
 
 const initRecovery = `CREATE TABLE IF NOT EXISTS grape_file_changes(
- id INTEGER PRIMARY KEY,state_id INTEGER NOT NULL REFERENCES session_states(id) ON DELETE CASCADE,run TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,before BLOB NOT NULL,expected TEXT NOT NULL,status TEXT NOT NULL);
+ id INTEGER PRIMARY KEY,state_id INTEGER NOT NULL REFERENCES session_states(id) ON DELETE CASCADE,run TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',before BLOB NOT NULL,after BLOB,expected TEXT NOT NULL,status TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS grape_changes_scope ON grape_file_changes(state_id,id);
+CREATE INDEX IF NOT EXISTS grape_changes_run ON grape_file_changes(state_id,run,id);
 CREATE TABLE IF NOT EXISTS grape_recoveries(id TEXT PRIMARY KEY,state_id INTEGER NOT NULL REFERENCES session_states(id) ON DELETE CASCADE,run TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,detail TEXT NOT NULL,at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS grape_backups(op TEXT NOT NULL REFERENCES grape_recoveries(id) ON DELETE CASCADE,root TEXT NOT NULL,path TEXT NOT NULL,image BLOB NOT NULL,first_change INTEGER NOT NULL,last_change INTEGER NOT NULL,target TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(op,root,path));
 CREATE TRIGGER IF NOT EXISTS grape_forget_deleted AFTER UPDATE OF deleted_at ON session_states WHEN NEW.deleted_at IS NOT NULL BEGIN
 DELETE FROM grape_file_changes WHERE state_id=NEW.id;DELETE FROM grape_turns WHERE state_id=NEW.id;DELETE FROM grape_recoveries WHERE state_id=NEW.id;END`
 
+// ensureFileChangeColumns adds additive columns to pre-existing databases
+// without rewriting or fabricating values for legacy rows.
+func ensureFileChangeColumns(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info(grape_file_changes)")
+	if err != nil {
+		return err
+	}
+	var hasAfter, hasSource bool
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err = rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		switch name {
+		case "after":
+			hasAfter = true
+		case "source":
+			hasSource = true
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !hasSource {
+		if _, err = db.ExecContext(ctx, "ALTER TABLE grape_file_changes ADD COLUMN source TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	if !hasAfter {
+		if _, err = db.ExecContext(ctx, "ALTER TABLE grape_file_changes ADD COLUMN after BLOB"); err != nil {
+			return err
+		}
+	}
+	_, err = db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS grape_changes_run ON grape_file_changes(state_id,run,id)")
+	return err
+}
+
 func (rt *Runtime) saveTracked(ctx context.Context, d *coding.Directory, in saveIn) error {
 	if rt.turnDB == nil {
 		return d.Save(in.FileName, in.Contents, in.Overwrite)
 	}
-	return rt.trackWrite(ctx, d, in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
+	return rt.trackWrite(ctx, d, "save_file", in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
 		if i.Exists && !in.Overwrite {
 			return i, errors.New("file exists")
 		}
@@ -47,7 +92,7 @@ func (rt *Runtime) replaceTracked(ctx context.Context, d *coding.Directory, in r
 	if rt.turnDB == nil {
 		return d.Replace(in.FileName, in.OldString, in.NewString, in.NumReplacements)
 	}
-	return rt.trackWrite(ctx, d, in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
+	return rt.trackWrite(ctx, d, "replace_content", in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
 		if !i.Exists || !utf8.Valid(i.Data) || in.OldString == "" || !strings.Contains(string(i.Data), in.OldString) {
 			return i, errors.New("no matching UTF-8 content")
 		}
@@ -60,7 +105,7 @@ func (rt *Runtime) replaceTracked(ctx context.Context, d *coding.Directory, in r
 	})
 }
 
-func (rt *Runtime) trackWrite(ctx context.Context, d *coding.Directory, path string, change func(coding.FileImage) (coding.FileImage, error)) error {
+func (rt *Runtime) trackWrite(ctx context.Context, d *coding.Directory, source, path string, change func(coding.FileImage) (coding.FileImage, error)) error {
 	st := stateFrom(ctx)
 	if st == nil {
 		return errors.New("missing run scope")
@@ -88,8 +133,12 @@ func (rt *Runtime) trackWrite(ctx context.Context, d *coding.Directory, path str
 	if err != nil {
 		return err
 	}
-	res, err := rt.turnDB.ExecContext(ctx, `INSERT INTO grape_file_changes(state_id,run,root,path,before,expected,status)
-	SELECT id,?,?,?,?,?,'pending' FROM session_states s WHERE `+sessionScope+` AND COALESCE((SELECT SUM(length(before)) FROM grape_file_changes WHERE state_id=s.id),0)+?<=33554432`, st.runID, d.Path(), path, raw, expected, rt.appName, st.user, st.session, len(raw))
+	afterRaw, err := json.Marshal(after)
+	if err != nil {
+		return err
+	}
+	res, err := rt.turnDB.ExecContext(ctx, `INSERT INTO grape_file_changes(state_id,run,root,path,source,before,after,expected,status)
+	SELECT id,?,?,?,?,?,?,?,'pending' FROM session_states s WHERE `+sessionScope+` AND COALESCE((SELECT SUM(length(before)+COALESCE(length(after),0)) FROM grape_file_changes WHERE state_id=s.id),0)+?<=33554432`, st.runID, d.Path(), path, source, raw, afterRaw, expected, rt.appName, st.user, st.session, len(raw)+len(afterRaw))
 	if err != nil {
 		return err
 	}
@@ -420,7 +469,7 @@ func (rt *Runtime) markRestored(ctx context.Context, user, id, run string, f res
 		return e
 	}
 	defer tx.Rollback()
-	_, e = tx.ExecContext(ctx, "UPDATE grape_file_changes SET status='restored' WHERE id BETWEEN ? AND ? AND root=? AND path=? AND state_id=(SELECT id FROM session_states WHERE "+sessionScope+")", f.first, f.last, f.Root, f.Path, rt.appName, user, id)
+	_, e = tx.ExecContext(ctx, "UPDATE grape_file_changes SET status='restored' WHERE id BETWEEN ? AND ? AND root=? AND path=? AND status IN ('applied','pending') AND state_id=(SELECT id FROM session_states WHERE "+sessionScope+")", f.first, f.last, f.Root, f.Path, rt.appName, user, id)
 	if e != nil {
 		return e
 	}
@@ -485,4 +534,109 @@ func (rt *Runtime) RecoveryBackups(ctx context.Context, user, id, op string) ([]
 // RecoveryLimits reports the current fixed limits without scanning the workspace.
 func (rt *Runtime) RecoveryLimits() agent.RecoveryLimits {
 	return agent.RecoveryLimits{FileBytes: coding.MaxImageBytes, SessionChangeBytes: 32 << 20, SessionBackupBytes: 64 << 20}
+}
+
+func (rt *Runtime) sessionStateID(ctx context.Context, user, id string) (int64, error) {
+	var stateID int64
+	err := rt.turnDB.QueryRowContext(ctx, "SELECT id FROM session_states WHERE "+sessionScope, rt.appName, user, id).Scan(&stateID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, agent.Wrap(agent.ErrSession, "file_changes", agent.ErrSessionNotFound)
+	}
+	if err != nil {
+		return 0, agent.Wrap(agent.ErrSession, "file_changes", err)
+	}
+	return stateID, nil
+}
+
+// RunFileChanges lists managed file writes recorded for one Run in execution
+// order. It reads persisted records only and never inspects current workspace
+// files or Git state.
+func (rt *Runtime) RunFileChanges(ctx context.Context, user, id, run string) (agent.RunFileChanges, error) {
+	out := agent.RunFileChanges{
+		RunID:         run,
+		TrackingScope: []string{"save_file", "replace_content"},
+	}
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return out, e
+	}
+	defer done()
+	if e := rt.checkpointScope(user, id); e != nil {
+		return out, e
+	}
+	if run == "" {
+		return out, agent.Invalid("file_changes", errors.New("run ID required"))
+	}
+	stateID, e := rt.sessionStateID(ctx, user, id)
+	if e != nil {
+		return out, e
+	}
+	rows, e := rt.turnDB.QueryContext(ctx, "SELECT id,root,path,source,before,after,expected,status FROM grape_file_changes WHERE state_id=? AND run=? ORDER BY id", stateID, run)
+	if e != nil {
+		return out, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int64
+		var root, path, source, expected, status string
+		var beforeRaw, afterRaw []byte
+		if e = rows.Scan(&seq, &root, &path, &source, &beforeRaw, &afterRaw, &expected, &status); e != nil {
+			return out, e
+		}
+		var beforeImg coding.FileImage
+		if e = json.Unmarshal(beforeRaw, &beforeImg); e != nil {
+			return out, e
+		}
+		out.Changes = append(out.Changes, agent.RunFileChange{
+			Sequence:     seq,
+			RunID:        run,
+			Root:         root,
+			Path:         path,
+			Source:       source,
+			BeforeDigest: beforeImg.Digest(),
+			AfterDigest:  expected,
+			Status:       status,
+			HasAfter:     len(afterRaw) > 0,
+		})
+	}
+	return out, rows.Err()
+}
+
+// RunFileChangeImages returns the persisted before and after images for one
+// recorded managed write in a Run. Legacy rows without a stored after-image
+// return hasAfter=false and a zero after image without reading disk.
+func (rt *Runtime) RunFileChangeImages(ctx context.Context, user, id, run string, sequence int64) (before, after coding.FileImage, hasAfter bool, err error) {
+	ctx, done, e := rt.beginSessionOperation(ctx)
+	if e != nil {
+		return before, after, false, e
+	}
+	defer done()
+	if e := rt.checkpointScope(user, id); e != nil {
+		return before, after, false, e
+	}
+	if run == "" {
+		return before, after, false, agent.Invalid("file_changes", errors.New("run ID required"))
+	}
+	if sequence <= 0 {
+		return before, after, false, agent.Invalid("file_changes", errors.New("positive sequence required"))
+	}
+	stateID, e := rt.sessionStateID(ctx, user, id)
+	if e != nil {
+		return before, after, false, e
+	}
+	var beforeRaw, afterRaw []byte
+	e = rt.turnDB.QueryRowContext(ctx, "SELECT before,after FROM grape_file_changes WHERE state_id=? AND run=? AND id=?", stateID, run, sequence).Scan(&beforeRaw, &afterRaw)
+	if e != nil {
+		return before, after, false, agent.Wrap(agent.ErrSession, "file_changes", e)
+	}
+	if e = json.Unmarshal(beforeRaw, &before); e != nil {
+		return before, after, false, e
+	}
+	if len(afterRaw) > 0 {
+		if e = json.Unmarshal(afterRaw, &after); e != nil {
+			return before, after, false, e
+		}
+		hasAfter = true
+	}
+	return before, after, hasAfter, nil
 }
