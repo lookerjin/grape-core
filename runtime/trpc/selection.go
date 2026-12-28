@@ -181,5 +181,9 @@ func (t observedTransport) RoundTrip(q *http.Request) (*http.Response, error) {
 			st.httpClass.Store(&class)
 		}
 	}
+	if meta := modelCallFrom(q.Context()); meta != nil && meta.isResponsesProtocol() &&
+		res != nil && res.Body != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+		res.Body = wrapResponsesMetaReader(res.Body, res.Header.Get("Content-Type"), meta)
+	}
 	return res, e
 }
