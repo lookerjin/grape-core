@@ -30,6 +30,7 @@ type runState struct {
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string
+	maxField                  int
 	children                  map[string]*childCall
 	projection                agent.ContextStatus
 	hasProjection, compaction bool
@@ -595,7 +596,13 @@ func (rt *Runtime) decide(ctx context.Context, kind, detail, path string) error 
 		req.SessionID = st.session
 	}
 	req.InvocationID, req.AgentID = invocationMeta(ctx)
+	if st != nil && req.InvocationID != "" {
+		st.noteChildApprovalRequested(req.InvocationID, req.ID, kind, detail, path)
+	}
 	decision, err := rt.decider.Decide(ctx, req)
+	if st != nil && req.InvocationID != "" {
+		st.noteChildApprovalResolved(req.InvocationID, req.ID, kind, detail, path, err == nil && decision.Allow)
+	}
 	if err != nil {
 		rt.recordDecision(ctx, kind, detail, path, false, err.Error(), req.ID)
 		return agent.Wrap(agent.ErrPermissionDenied, kind, err)

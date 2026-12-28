@@ -861,6 +861,7 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	if key != "" {
 		st.secrets = append(append([]string(nil), st.secrets...), key)
 	}
+	st.maxField = rt.maxField
 	st.permission = req.Permission
 	st.requireApproval = req.RequireApproval
 	st.compaction = rt.cfg.Context.Compaction
