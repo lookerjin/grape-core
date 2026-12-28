@@ -121,6 +121,50 @@ type SessionHistoryReader interface {
 	SessionHistory(ctx context.Context, userID, sessionID string, eventLimit int) ([]HistoryMessage, error)
 }
 
+// HistoryDirection selects the traversal direction for paginated session history.
+type HistoryDirection string
+
+const (
+	// HistoryDirectionBefore reads events older than the cursor/anchor, or the
+	// newest page when neither Cursor nor AnchorEventID is set.
+	HistoryDirectionBefore HistoryDirection = "before"
+	// HistoryDirectionAfter reads events newer than the cursor/anchor, or the
+	// oldest page when neither Cursor nor AnchorEventID is set.
+	HistoryDirectionAfter HistoryDirection = "after"
+)
+
+// MaxHistoryPageLimit bounds the maximum persisted-event page size accepted by
+// SessionHistoryPager methods.
+const MaxHistoryPageLimit = 1000
+
+// HistoryPageOptions controls bounded bidirectional session history reading.
+// Limit bounds the number of persisted events read for one page (1 to
+// MaxHistoryPageLimit); each persisted event may project to zero, one, or
+// multiple HistoryMessage values. Direction defaults to HistoryDirectionBefore
+// when empty. Specify at most one of Cursor or AnchorEventID.
+type HistoryPageOptions struct {
+	Direction     HistoryDirection `json:"direction,omitempty"`
+	Limit         int              `json:"limit"`
+	Cursor        string           `json:"cursor,omitempty"`
+	AnchorEventID string           `json:"anchor_event_id,omitempty"`
+}
+
+// HistoryPage is one bounded page of projected session history in chronological
+// order (oldest to newest within the page).
+type HistoryPage struct {
+	Messages     []HistoryMessage `json:"messages"`
+	BeforeCursor string           `json:"before_cursor,omitempty"`
+	AfterCursor  string           `json:"after_cursor,omitempty"`
+	HasBefore    bool             `json:"has_before"`
+	HasAfter     bool             `json:"has_after"`
+}
+
+// SessionHistoryPager is an optional read-only capability of a Runtime for
+// bounded bidirectional session history traversal.
+type SessionHistoryPager interface {
+	SessionHistoryPage(ctx context.Context, userID, sessionID string, opts HistoryPageOptions) (HistoryPage, error)
+}
+
 // HistoryMessage is a persisted conversation message in chronological order.
 type HistoryMessage struct {
 	Attachments []AttachmentInfo  `json:"attachments,omitempty"`
