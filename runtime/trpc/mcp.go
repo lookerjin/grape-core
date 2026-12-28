@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -53,8 +57,11 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 	var sets []tool.ToolSet
 	defer func() {
 		if resultErr != nil {
+			secrets := rt.secretSnapshot()
 			for _, opened := range sets {
-				resultErr = errors.Join(resultErr, opened.Close())
+				if closeErr := opened.Close(); closeErr != nil {
+					resultErr = errors.Join(resultErr, fmt.Errorf("close mcp %s: %s", opened.Name(), redactDetail(closeErr.Error(), secrets)))
+				}
 			}
 		}
 	}()
@@ -75,18 +82,33 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 			})
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		set, err := rt.dialMCP(ctx, server)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			var se *mcp.StartupError
+			if !errors.As(err, &se) {
+				se = &mcp.StartupError{
+					Server:    server.Name,
+					Transport: transportOf(server),
+					Stage:     mcp.StageInit,
+					Reason:    mcp.ReasonUnknown,
+					Detail:    auditedMCPDetail(mcp.StageInit, mcp.ReasonUnknown, 0),
+				}
 			}
-			redacted := redactDetail(err.Error(), rt.secrets)
 			rt.mcpStatus = append(rt.mcpStatus, mcp.Status{
-				Name: server.Name, Transport: transportOf(server), State: "failed",
-				Detail: redacted, Isolation: isolationOf(server),
+				Name:       se.Server,
+				Transport:  se.Transport,
+				State:      "failed",
+				Stage:      se.Stage,
+				Reason:     se.Reason,
+				HTTPStatus: se.HTTPStatus,
+				Detail:     se.Detail,
+				Isolation:  isolationOf(server),
 			})
-			if rt.cfg.MCP.Strict {
-				return fmt.Errorf("%s", redacted)
+			if ctx.Err() != nil || rt.cfg.MCP.Strict {
+				return se
 			}
 			continue
 		}
@@ -161,18 +183,26 @@ func (rt *Runtime) headerPolicy(server mcp.Server) mcp.HeaderPolicy {
 }
 
 func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet, error) {
+	transport := transportOf(server)
 	policy := rt.headerPolicy(server)
 	headers, secrets, err := mcp.ResolveHeaders(server.Headers, policy)
 	if err != nil {
-		return nil, fmt.Errorf("mcp %s: %w", server.Name, err)
+		return nil, credentialStartupError(server.Name, transport, err, rt.secretSnapshot())
 	}
 	if ref := strings.TrimSpace(server.CredentialRef); ref != "" {
 		if _, exists := headers["Authorization"]; exists {
-			return nil, fmt.Errorf("mcp %s: credential_ref is set but Authorization is already set", server.Name)
+			return nil, &mcp.StartupError{
+				Server:    server.Name,
+				Transport: transport,
+				Stage:     mcp.StageCredentials,
+				Reason:    mcp.ReasonCredentialConflict,
+				Detail:    auditedMCPDetail(mcp.StageCredentials, mcp.ReasonCredentialConflict, 0),
+			}
 		}
 		value, err := mcp.ResolveRef(ref, policy)
 		if err != nil {
-			return nil, fmt.Errorf("mcp %s: %w", server.Name, err)
+			allSecrets := append(slices.Clone(rt.secretSnapshot()), secrets...)
+			return nil, credentialStartupError(server.Name, transport, err, allSecrets)
 		}
 		if headers == nil {
 			headers = map[string]string{}
@@ -186,7 +216,7 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 	rt.secrets = append(slices.Clone(rt.secrets), secrets...)
 	rt.secretMu.Unlock()
 	cfg := trpcmcp.ConnectionConfig{
-		Transport: transportOf(server),
+		Transport: transport,
 		Command:   server.Command,
 		Args:      server.Args,
 		ServerURL: server.URL,
@@ -200,17 +230,254 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 		cfg.Timeout = 20 * time.Second
 	}
 	options := []trpcmcp.ToolSetOption{trpcmcp.WithName(server.Name)}
-	if cfg.Transport == "streamable" {
-		// Grape consumes tool responses on POST and has no notification listener,
-		// so keep the optional background GET SSE listener disabled.
-		options = append(options, trpcmcp.WithMCPOptions(mcpclient.WithClientGetSSEEnabled(false)))
+	var probe *mcpHTTPProbe
+	if !isStdio(server) {
+		probe = newMCPHTTPProbe()
+		mcpOpts := []mcpclient.ClientOption{
+			mcpclient.WithHTTPReqHandler(probe),
+			mcpclient.WithClientLogger(discardMCPLogger{}),
+		}
+		if cfg.Transport == "streamable" {
+			// Grape consumes tool responses on POST and has no notification listener,
+			// so keep the optional background GET SSE listener disabled.
+			mcpOpts = append(mcpOpts, mcpclient.WithClientGetSSEEnabled(false))
+		}
+		options = append(options, trpcmcp.WithMCPOptions(mcpOpts...))
 	}
+	initCtx, cancelInit := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancelInit()
 	set := trpcmcp.NewMCPToolSet(cfg, options...)
-	if err := set.Init(ctx); err != nil {
+	initErr := set.Init(initCtx)
+	if probe != nil {
+		probe.finish()
+	}
+	if initErr != nil {
 		_ = set.Close()
-		return nil, fmt.Errorf("mcp %s: %w", server.Name, err)
+		return nil, classifyMCPInitError(server.Name, transport, ctx, initCtx, initErr, probe)
 	}
 	return set, nil
+}
+
+func credentialStartupError(server, transport string, err error, secrets []string) *mcp.StartupError {
+	reason := mcp.ReasonUnknown
+	switch {
+	case errors.Is(err, mcp.ErrCredentialMissing):
+		reason = mcp.ReasonCredentialMissing
+	case errors.Is(err, mcp.ErrCredentialDenied):
+		reason = mcp.ReasonCredentialDenied
+	case errors.Is(err, mcp.ErrCredentialConflict):
+		reason = mcp.ReasonCredentialConflict
+	}
+	detail := redactDetail(err.Error(), secrets)
+	return &mcp.StartupError{
+		Server:    server,
+		Transport: transport,
+		Stage:     mcp.StageCredentials,
+		Reason:    reason,
+		Detail:    detail,
+	}
+}
+
+// mcpHTTPProbe reuses trpc-mcp-go's HTTPReqHandler and RPCMethodFromContext
+// extension points to observe HTTP startup phases, status codes, and transport
+// errors without matching raw upstream error strings.
+type mcpHTTPProbe struct {
+	base       mcpclient.HTTPReqHandler
+	mu         sync.Mutex
+	active     bool
+	stage      mcp.Stage
+	httpStatus int
+	err        error
+}
+
+func newMCPHTTPProbe() *mcpHTTPProbe {
+	return &mcpHTTPProbe{
+		base:   mcpclient.NewDefaultHTTPReqHandler(),
+		active: true,
+	}
+}
+
+func (p *mcpHTTPProbe) finish() {
+	p.mu.Lock()
+	p.active = false
+	p.mu.Unlock()
+}
+
+func (p *mcpHTTPProbe) snapshot() (stage mcp.Stage, httpStatus int, err error) {
+	if p == nil {
+		return "", 0, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stage, p.httpStatus, p.err
+}
+
+func (p *mcpHTTPProbe) Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	p.mu.Lock()
+	active := p.active
+	if active {
+		stage := mcp.StageInitialize
+		if mcpclient.RPCMethodFromContext(ctx) == mcpclient.MethodToolsList {
+			stage = mcp.StageListTools
+		}
+		p.stage = stage
+		p.httpStatus = 0
+		p.err = nil
+	}
+	p.mu.Unlock()
+
+	resp, err := p.base.Handle(ctx, client, req)
+	if !active {
+		return resp, err
+	}
+	if err != nil {
+		p.mu.Lock()
+		p.err = err
+		p.mu.Unlock()
+		return resp, err
+	}
+	if resp != nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) {
+		p.mu.Lock()
+		p.httpStatus = resp.StatusCode
+		p.mu.Unlock()
+		// Strip unaudited non-2xx HTTP response bodies during startup so
+		// upstream transports (such as SSE) cannot embed them into errors or logs.
+		if resp.Body != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			resp.Body = http.NoBody
+		}
+	}
+	return resp, nil
+}
+
+// discardMCPLogger keeps trpc-mcp-go's HTTP client from writing unaudited
+// response bodies or transport internals to stdout/stderr logs.
+type discardMCPLogger struct{}
+
+func (discardMCPLogger) Debug(...interface{})          {}
+func (discardMCPLogger) Debugf(string, ...interface{}) {}
+func (discardMCPLogger) Info(...interface{})           {}
+func (discardMCPLogger) Infof(string, ...interface{})  {}
+func (discardMCPLogger) Warn(...interface{})           {}
+func (discardMCPLogger) Warnf(string, ...interface{})  {}
+func (discardMCPLogger) Error(...interface{})          {}
+func (discardMCPLogger) Errorf(string, ...interface{}) {}
+func (discardMCPLogger) Fatal(...interface{})          {}
+func (discardMCPLogger) Fatalf(string, ...interface{}) {}
+
+func classifyMCPInitError(server, transport string, callerCtx, initCtx context.Context, initErr error, probe *mcpHTTPProbe) *mcp.StartupError {
+	stage, httpStatus, probeErr := probe.snapshot()
+	if stage == "" {
+		stage = mcp.StageInit
+	}
+	reason, status := classifyMCPInitReason(callerCtx, initCtx, initErr, httpStatus, probeErr)
+	return &mcp.StartupError{
+		Server:     server,
+		Transport:  transport,
+		Stage:      stage,
+		Reason:     reason,
+		HTTPStatus: status,
+		Detail:     auditedMCPDetail(stage, reason, status),
+	}
+}
+
+func classifyMCPInitReason(callerCtx, initCtx context.Context, initErr error, httpStatus int, probeErr error) (mcp.Reason, int) {
+	if errors.Is(callerCtx.Err(), context.Canceled) {
+		return mcp.ReasonCancelled, 0
+	}
+	if errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+		return mcp.ReasonTimeout, 0
+	}
+	if errors.Is(initErr, context.Canceled) || errors.Is(probeErr, context.Canceled) {
+		return mcp.ReasonCancelled, 0
+	}
+	if errors.Is(initErr, context.DeadlineExceeded) || errors.Is(probeErr, context.DeadlineExceeded) || errors.Is(initCtx.Err(), context.DeadlineExceeded) {
+		return mcp.ReasonTimeout, 0
+	}
+	var netErr net.Error
+	if (errors.As(initErr, &netErr) && netErr.Timeout()) || (errors.As(probeErr, &netErr) && netErr.Timeout()) {
+		return mcp.ReasonTimeout, 0
+	}
+	if httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden {
+		return mcp.ReasonAuthFailed, httpStatus
+	}
+	if httpStatus != 0 {
+		return mcp.ReasonHTTPStatus, httpStatus
+	}
+	if isMCPProtocolError(initErr) {
+		return mcp.ReasonProtocol, 0
+	}
+	if isMCPTransportError(initErr, probeErr) {
+		return mcp.ReasonTransport, 0
+	}
+	return mcp.ReasonUnknown, 0
+}
+
+func isMCPProtocolError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range []error{
+		mcpclient.ErrInvalidContentType,
+		mcpclient.ErrResponseParsing,
+		mcpclient.ErrMissingResultField,
+		mcpclient.ErrInvalidResponseType,
+		mcpclient.ErrRequestSerialization,
+		mcpclient.ErrSSENotSupported,
+		mcpclient.ErrStreamingNotSupported,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMCPTransportError(initErr, probeErr error) bool {
+	if probeErr != nil {
+		return true
+	}
+	if initErr == nil {
+		return false
+	}
+	if errors.Is(initErr, mcpclient.ErrHTTPRequestFailed) || errors.Is(initErr, mcpclient.ErrHTTPRequestCreation) {
+		return true
+	}
+	var netErr net.Error
+	var urlErr *url.Error
+	var execErr *exec.Error
+	var pathErr *os.PathError
+	return errors.As(initErr, &netErr) || errors.As(initErr, &urlErr) || errors.As(initErr, &execErr) || errors.As(initErr, &pathErr)
+}
+
+func auditedMCPDetail(stage mcp.Stage, reason mcp.Reason, httpStatus int) string {
+	switch reason {
+	case mcp.ReasonAuthFailed, mcp.ReasonHTTPStatus:
+		if httpStatus > 0 {
+			return fmt.Sprintf("HTTP status %d", httpStatus)
+		}
+		return "HTTP error"
+	case mcp.ReasonCancelled:
+		return "request cancelled"
+	case mcp.ReasonTimeout:
+		return "request timed out"
+	case mcp.ReasonTransport:
+		return "transport failed"
+	case mcp.ReasonProtocol:
+		return "protocol error"
+	case mcp.ReasonCredentialConflict:
+		return "credential_ref is set but Authorization is already set"
+	case mcp.ReasonCredentialMissing:
+		return "credential reference missing"
+	case mcp.ReasonCredentialDenied:
+		return "credential reference denied"
+	default:
+		if stage == mcp.StageListTools {
+			return "tool listing failed"
+		}
+		return "initialization failed"
+	}
 }
 
 // minimalStdioEnv launches the server via env -i so the process does not

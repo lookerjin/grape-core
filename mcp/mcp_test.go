@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -64,4 +66,43 @@ type ConnectorFunc func(context.Context, Server) (Status, error)
 
 func (f ConnectorFunc) Connect(ctx context.Context, server Server) (Status, error) {
 	return f(ctx, server)
+}
+
+func TestStartupErrorSemanticsAndCredentialSentinels(t *testing.T) {
+	cancelled := &StartupError{Server: "s1", Transport: "streamable", Stage: StageInitialize, Reason: ReasonCancelled, Detail: "request cancelled"}
+	if !errors.Is(cancelled, context.Canceled) || errors.Is(cancelled, context.DeadlineExceeded) {
+		t.Fatalf("unexpected unwrap for cancelled: %v", cancelled.Unwrap())
+	}
+	timedOut := &StartupError{Server: "s2", Transport: "stdio", Stage: StageInit, Reason: ReasonTimeout, Detail: "request timed out"}
+	if !errors.Is(timedOut, context.DeadlineExceeded) || errors.Is(timedOut, context.Canceled) {
+		t.Fatalf("unexpected unwrap for timeout: %v", timedOut.Unwrap())
+	}
+	auth := &StartupError{Server: "s3", Transport: "sse", Stage: StageInitialize, Reason: ReasonAuthFailed, HTTPStatus: 401, Detail: "HTTP status 401"}
+	if auth.Unwrap() != nil {
+		t.Fatalf("expected nil unwrap for auth failure, got %v", auth.Unwrap())
+	}
+	if !strings.Contains(auth.Error(), "s3") || !strings.Contains(auth.Error(), "initialize/auth_failed") {
+		t.Fatalf("unexpected error string: %q", auth.Error())
+	}
+	raw, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back StartupError
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back != *auth {
+		t.Fatalf("roundtrip mismatch: got %+v want %+v", back, *auth)
+	}
+
+	if _, _, err := ResolveHeaders(map[string]string{"Authorization": "env:MISSING_MCP_UNIT_TEST_VAR"}, HeaderPolicy{}); !errors.Is(err, ErrCredentialMissing) {
+		t.Fatalf("expected ErrCredentialMissing, got %v", err)
+	}
+	if _, err := ResolveRef("file:/tmp/nope", HeaderPolicy{Plugin: true}); !errors.Is(err, ErrCredentialDenied) {
+		t.Fatalf("expected ErrCredentialDenied for plugin file:, got %v", err)
+	}
+	if _, err := ResolveRef("env:SECRET", HeaderPolicy{Plugin: true}); !errors.Is(err, ErrCredentialDenied) {
+		t.Fatalf("expected ErrCredentialDenied for plugin env:, got %v", err)
+	}
 }
