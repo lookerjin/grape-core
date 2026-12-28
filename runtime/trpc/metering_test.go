@@ -2,9 +2,11 @@ package trpcruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -910,6 +912,170 @@ func TestMeteringNestedSideQuestionAndBackgroundTaskPaths(t *testing.T) {
 			if strings.Contains(s, secretKey) || strings.Contains(s, promptSecret) || strings.Contains(s, replyBody) {
 				t.Fatalf("usage leaked secret or content: %s", s)
 			}
+		}
+	})
+}
+
+type chunkedReader struct {
+	data  []byte
+	step  int
+	index int
+}
+
+func (c *chunkedReader) Read(p []byte) (int, error) {
+	if c.index >= len(c.data) {
+		return 0, io.EOF
+	}
+	limit := c.step
+	if limit <= 0 || limit > len(p) {
+		limit = len(p)
+	}
+	rem := len(c.data) - c.index
+	if limit > rem {
+		limit = rem
+	}
+	n := copy(p, c.data[c.index:c.index+limit])
+	c.index += n
+	return n, nil
+}
+
+func (c *chunkedReader) Close() error { return nil }
+
+func TestResponsesSSEReaderMultilineAndReadBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		chunkSize int
+		wantID    string
+		wantModel string
+	}{
+		{
+			name: "multiline_data_lf_1byte_reads",
+			payload: "event: response.completed\n" +
+				": keepalive comment\n" +
+				"data: {\"type\":\"response.completed\",\n" +
+				"data: \"response\":{\n" +
+				"data: \"id\":\"resp_ml_lf\",\n" +
+				"data: \"model\":\"gpt-5-ml-lf\"\n" +
+				"data: }}\n\n",
+			chunkSize: 1,
+			wantID:    "resp_ml_lf",
+			wantModel: "gpt-5-ml-lf",
+		},
+		{
+			name: "multiline_data_crlf_split_across_reads",
+			payload: "event: response.output_text.delta\r\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\r\n" +
+				"\r\n" +
+				"event: response.completed\r\n" +
+				"data:{\"type\":\"response.completed\",\r\n" +
+				": comment inside event\r\n" +
+				"data: \"response\":{\"id\":\"resp_ml_crlf\",\r\n" +
+				"data: \"model\":\"gpt-5-ml-crlf\"}}\r\n" +
+				"\r\n",
+			chunkSize: 3,
+			wantID:    "resp_ml_crlf",
+			wantModel: "gpt-5-ml-crlf",
+		},
+		{
+			name: "oversized_event_skipped_then_subsequent_event_captured",
+			payload: "event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"" + strings.Repeat("x", maxResponsesMetaScanBytes+128) + "\"}\n\n" +
+				"event: response.completed\n" +
+				"data: {\"type\":\"response.completed\",\n" +
+				"data: \"response\":{\"id\":\"resp_after_big\",\"model\":\"gpt-5-after-big\"}}\n\n",
+			chunkSize: 4096,
+			wantID:    "resp_after_big",
+			wantModel: "gpt-5-after-big",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := newModelCallMeta()
+			meta.setResponsesProtocol()
+			src := &chunkedReader{data: []byte(tc.payload), step: tc.chunkSize}
+			rc := wrapResponsesMetaReader(src, "text/event-stream; charset=utf-8", meta)
+			gotBytes, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotBytes, []byte(tc.payload)) {
+				t.Fatalf("passthrough bytes altered: len got=%d want=%d", len(gotBytes), len(tc.payload))
+			}
+			_, gotID, gotModel := meta.resolve(nil)
+			if gotID != tc.wantID || gotModel != tc.wantModel {
+				t.Fatalf("got id=%q model=%q, want id=%q model=%q", gotID, gotModel, tc.wantID, tc.wantModel)
+			}
+		})
+	}
+
+	t.Run("e2e_responses_stream_multiline_data_crlf", func(t *testing.T) {
+		ctx := context.Background()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: response.output_text.delta\r\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"delta\":\"multi\"}\r\n" +
+					"\r\n" +
+					"event: response.completed\r\n" +
+					"data: {\"type\":\"response.completed\",\r\n" +
+					"data: \"response\":{\"id\":\"resp_e2e_ml\",\"object\":\"response\",\"created_at\":1700000000,\"status\":\"completed\",\r\n" +
+					"data: \"model\":\"gpt-5-multiline-2026\",\r\n" +
+					"data: \"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"multi\",\"annotations\":[]}]}],\r\n" +
+					"data: \"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":6}}}}\r\n" +
+					"\r\n",
+			))
+		}))
+		defer server.Close()
+
+		dir := t.TempDir()
+		reg, err := infra.Open(infra.Options{
+			Scope:             infra.Scope{App: "meter-ml", User: "user"},
+			Database:          filepath.Join(dir, "models.db"),
+			Store:             &infra.MemoryStore{},
+			AllowLoopbackHTTP: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+
+		cfg := config.Default()
+		cfg.Model.Generation.Stream = boolPtr(true)
+		rt, err := New(Options{AppName: "meter-ml", Config: &cfg, DataDir: dir, ModelRegistry: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		conn, err := reg.AddKey(ctx, infra.Provider{ID: "resp", Protocol: infra.Responses, Endpoint: server.URL + "/v1"}, "resp", "sk-ml-secret-1234")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := rt.Start(ctx, agent.RunRequest{
+			UserID:    "user",
+			SessionID: "ml-sess",
+			Message:   "hi",
+			ModelRef:  &agent.ModelRef{ConnectionID: conn.ID, ModelID: "gpt-5-selected"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events := collect(t, h)
+		usages := collectUsageEvents(events)
+		if len(usages) != 1 {
+			t.Fatalf("usages=%d events=%s", len(usages), eventBlob(events))
+		}
+		got := usages[0].Usage
+		if got.ResponseID != "resp_e2e_ml" || got.Model != "gpt-5-multiline-2026" || got.ModelStatus != agent.UsageModelReported {
+			t.Fatalf("unexpected usage: %+v", got)
+		}
+		if got.PromptCacheAccounting != agent.PromptCacheAccountingInclusive || got.CacheReadTokens == nil || *got.CacheReadTokens != 6 {
+			t.Fatalf("unexpected cache accounting/details: %+v", got)
 		}
 	})
 }

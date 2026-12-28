@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/agent"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -322,11 +324,22 @@ func (r *responsesJSONReader) finish() {
 	r.buf.Reset()
 }
 
+// responsesSSEReader frames SSE events synchronously across arbitrary Read
+// boundaries under maxResponsesMetaScanBytes and delegates event parsing
+// (multi-line data, comments, optional space after colon, CRLF/LF) to
+// openai-go/v3's ssestream.NewDecoder.
+//
+// ssestream.NewDecoder cannot wrap res.Body directly here because it is a
+// pull-based bufio.Scanner (32 MiB max buffer) owned by the upstream SDK;
+// duplicating res.Body through an io.Pipe/goroutine would risk read/cancel
+// coupling and async ordering races before upstream finishes the final event.
 type responsesSSEReader struct {
-	inner    io.ReadCloser
-	meta     *modelCallMeta
-	line     bytes.Buffer
-	overflow bool
+	inner       io.ReadCloser
+	meta        *modelCallMeta
+	event       bytes.Buffer
+	lineBytes   int
+	lineFirstCR bool
+	overflow    bool
 }
 
 func (r *responsesSSEReader) Read(p []byte) (int, error) {
@@ -335,13 +348,13 @@ func (r *responsesSSEReader) Read(p []byte) (int, error) {
 		r.scan(p[:n])
 	}
 	if err == io.EOF {
-		r.flushLine()
+		r.dispatchEvent()
 	}
 	return n, err
 }
 
 func (r *responsesSSEReader) Close() error {
-	r.flushLine()
+	r.dispatchEvent()
 	return r.inner.Close()
 }
 
@@ -349,55 +362,75 @@ func (r *responsesSSEReader) scan(chunk []byte) {
 	for len(chunk) > 0 {
 		idx := bytes.IndexByte(chunk, '\n')
 		if idx < 0 {
-			if !r.overflow {
-				if r.line.Len()+len(chunk) > maxResponsesMetaScanBytes {
-					r.overflow = true
-					r.line.Reset()
-				} else {
-					_, _ = r.line.Write(chunk)
-				}
-			}
+			r.appendSegment(chunk)
 			return
 		}
-		if !r.overflow {
-			if r.line.Len()+idx > maxResponsesMetaScanBytes {
-				r.overflow = true
-				r.line.Reset()
-			} else {
-				_, _ = r.line.Write(chunk[:idx])
-				r.flushLine()
+		if idx > 0 {
+			r.appendSegment(chunk[:idx])
+		}
+		isBlank := r.lineBytes == 0 || (r.lineBytes == 1 && r.lineFirstCR)
+		wasCR := r.lineBytes == 1 && r.lineFirstCR
+		r.lineBytes = 0
+		r.lineFirstCR = false
+		if isBlank {
+			if wasCR && !r.overflow && r.event.Len() > 0 {
+				r.event.Truncate(r.event.Len() - 1)
 			}
-		} else {
-			r.overflow = false
-			r.line.Reset()
+			r.dispatchEvent()
+		} else if !r.overflow {
+			if r.event.Len()+1 > maxResponsesMetaScanBytes {
+				r.overflow = true
+				r.event.Reset()
+			} else {
+				_ = r.event.WriteByte('\n')
+			}
 		}
 		chunk = chunk[idx+1:]
 	}
 }
 
-func (r *responsesSSEReader) flushLine() {
-	if r.overflow || r.line.Len() == 0 {
+func (r *responsesSSEReader) appendSegment(seg []byte) {
+	if r.lineBytes == 0 && len(seg) > 0 {
+		r.lineFirstCR = seg[0] == '\r'
+	}
+	r.lineBytes += len(seg)
+	if r.overflow {
+		return
+	}
+	if r.event.Len()+len(seg) > maxResponsesMetaScanBytes {
+		r.overflow = true
+		r.event.Reset()
+		return
+	}
+	_, _ = r.event.Write(seg)
+}
+
+func (r *responsesSSEReader) dispatchEvent() {
+	if r.overflow || r.event.Len() == 0 {
 		r.overflow = false
-		r.line.Reset()
+		r.event.Reset()
 		return
 	}
-	raw := bytes.TrimSpace(r.line.Bytes())
-	r.line.Reset()
-	payload, ok := bytes.CutPrefix(raw, []byte("data:"))
-	if !ok {
+	if !bytes.Contains(r.event.Bytes(), []byte(`"response"`)) {
+		r.event.Reset()
 		return
 	}
-	payload = bytes.TrimSpace(payload)
-	if len(payload) == 0 || payload[0] != '{' || !bytes.Contains(payload, []byte(`"response"`)) {
-		return
+	_, _ = r.event.WriteString("\n\n")
+	dec := ssestream.NewDecoder(&http.Response{
+		Header: http.Header{},
+		Body:   io.NopCloser(bytes.NewReader(r.event.Bytes())),
+	})
+	for dec.Next() {
+		var env struct {
+			Response struct {
+				ID    string `json:"id"`
+				Model string `json:"model"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(dec.Event().Data, &env) == nil {
+			r.meta.observeResponsesWire(env.Response.ID, env.Response.Model)
+		}
 	}
-	var env struct {
-		Response struct {
-			ID    string `json:"id"`
-			Model string `json:"model"`
-		} `json:"response"`
-	}
-	if json.Unmarshal(payload, &env) == nil {
-		r.meta.observeResponsesWire(env.Response.ID, env.Response.Model)
-	}
+	_ = dec.Close()
+	r.event.Reset()
 }
