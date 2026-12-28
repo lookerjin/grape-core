@@ -221,8 +221,7 @@ func (rt *Runtime) previewManagedFile(
 
 	beforeText, beforeTrunc := redact.Truncate(string(change.Before.Data), agent.MaxApprovalPreviewBytes)
 	afterText, afterTrunc := redact.Truncate(string(change.After.Data), agent.MaxApprovalPreviewBytes)
-	diffRaw := coding.UnifiedDiff(change.Path, change.Before, change.After)
-	diffText, diffTrunc := redact.Truncate(diffRaw, agent.MaxApprovalPreviewBytes)
+	diffText, diffTrunc := coding.UnifiedDiff(change.Path, change.Before, change.After, agent.MaxApprovalPreviewBytes)
 
 	preview.Action = change.Action
 	preview.Previewable = true
