@@ -12,9 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/redact"
 	"github.com/lookerjin/grape-core/mcp"
+	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	trpcmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 	mcpclient "trpc.group/trpc-go/trpc-mcp-go"
@@ -344,22 +347,180 @@ func (st *runState) consumeMCPApproval(ctx context.Context, req *tool.Permission
 	return allowed
 }
 
+const (
+	toolOutcomesExtensionKey = "grape_core.tool_outcomes"
+	mcpResultErrorMessage    = "MCP tool returned an error result"
+)
+
+type toolOutcomeKey struct{ invocation, callID string }
+
+type toolOutcome struct {
+	Status  string `json:"status,omitempty"`
+	IsError *bool  `json:"is_error,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func (o toolOutcome) clone() toolOutcome {
+	o.IsError = cloneBoolPtr(o.IsError)
+	return o
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v
+	return &b
+}
+
+type resultErrorReporter interface {
+	RetryResultError() bool
+}
+
+func mcpOutcome(res any, err error, secrets []string) (toolOutcome, bool) {
+	if err != nil {
+		return toolOutcome{
+			Status: agent.ToolStatusTransportError,
+			Error:  redact.Text(err.Error(), secrets),
+		}, true
+	}
+	reporter, ok := res.(resultErrorReporter)
+	if !ok {
+		return toolOutcome{}, false
+	}
+	isErr := reporter.RetryResultError()
+	if isErr {
+		return toolOutcome{
+			Status:  agent.ToolStatusResultError,
+			IsError: &isErr,
+			Error:   mcpResultErrorMessage,
+		}, true
+	}
+	return toolOutcome{
+		Status:  agent.ToolStatusOK,
+		IsError: &isErr,
+	}, true
+}
+
+func (st *runState) recordToolOutcome(ctx context.Context, outcome toolOutcome) {
+	if st == nil || outcome.Status == "" {
+		return
+	}
+	callID, ok := tool.ToolCallIDFromContext(ctx)
+	if !ok || callID == "" {
+		return
+	}
+	invocation, _ := invocationMeta(ctx)
+	st.mu.Lock()
+	if st.toolOutcomes == nil {
+		st.toolOutcomes = make(map[toolOutcomeKey]toolOutcome)
+	}
+	st.toolOutcomes[toolOutcomeKey{invocation: invocation, callID: callID}] = outcome.clone()
+	st.mu.Unlock()
+}
+
+func (st *runState) attachToolOutcomes(evt *event.Event) {
+	if st == nil || evt == nil || evt.Response == nil || evt.IsPartial || evt.Object != model.ObjectTypeToolResponse {
+		return
+	}
+	var ids []string
+	for _, choice := range evt.Choices {
+		id := choice.Message.ToolID
+		if id == "" {
+			id = choice.Delta.ToolID
+		}
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var found map[string]toolOutcome
+	st.mu.Lock()
+	if len(st.toolOutcomes) > 0 {
+		for _, id := range ids {
+			key := toolOutcomeKey{invocation: evt.InvocationID, callID: id}
+			if outcome, ok := st.toolOutcomes[key]; ok {
+				if found == nil {
+					found = make(map[string]toolOutcome, len(ids))
+				}
+				found[id] = outcome.clone()
+				delete(st.toolOutcomes, key)
+			}
+		}
+	}
+	st.mu.Unlock()
+	if len(found) == 0 {
+		return
+	}
+	if existing := toolOutcomesFromEvent(evt); len(existing) > 0 {
+		for id, outcome := range existing {
+			if _, exists := found[id]; !exists {
+				found[id] = outcome.clone()
+			}
+		}
+	}
+	_ = event.SetExtension(evt, toolOutcomesExtensionKey, found)
+}
+
+func toolOutcomesFromEvent(evt *event.Event) map[string]toolOutcome {
+	if evt == nil {
+		return nil
+	}
+	outcomes, ok, err := event.GetExtension[map[string]toolOutcome](evt, toolOutcomesExtensionKey)
+	if err != nil || !ok || len(outcomes) == 0 {
+		return nil
+	}
+	return outcomes
+}
+
+func (t hostMCPTool) callSecrets(st *runState) []string {
+	var rtSecrets []string
+	if t.rt != nil {
+		rtSecrets = t.rt.secretSnapshot()
+	}
+	if st == nil || len(st.secrets) == 0 {
+		return rtSecrets
+	}
+	if len(rtSecrets) == 0 {
+		return st.secrets
+	}
+	combined := make([]string, 0, len(st.secrets)+len(rtSecrets))
+	combined = append(combined, st.secrets...)
+	combined = append(combined, rtSecrets...)
+	return combined
+}
+
 func (t hostMCPTool) Call(ctx context.Context, args []byte) (any, error) {
+	st := stateFrom(ctx)
+	record := func(res any, err error) {
+		if st == nil {
+			return
+		}
+		if outcome, ok := mcpOutcome(res, err, t.callSecrets(st)); ok {
+			st.recordToolOutcome(ctx, outcome)
+		}
+	}
 	t.set.mu.Lock()
 	if t.set.retired {
 		t.set.mu.Unlock()
-		return nil, fmt.Errorf("MCP server retired")
+		err := fmt.Errorf("MCP server retired")
+		record(nil, err)
+		return nil, err
 	}
 	t.set.calls++
 	t.set.mu.Unlock()
 	defer t.set.leave()
-	if st := stateFrom(ctx); st != nil {
+	if st != nil {
 		if !st.enterTool() {
+			record(nil, context.Canceled)
 			return nil, context.Canceled
 		}
 		defer st.leaveTool()
 	}
 	res, err := t.inner.Call(ctx, args)
+	record(res, err)
 	body := map[string]any{"isolation": "none", "result": res}
 	if err != nil {
 		body["error"] = err.Error()

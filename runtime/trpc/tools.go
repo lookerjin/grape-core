@@ -27,6 +27,7 @@ type runState struct {
 	nativeTurnStarted         atomic.Bool
 	nativeWriteFailed         atomic.Bool
 	approvedMCP               map[mcpPermissionCall]bool
+	toolOutcomes              map[toolOutcomeKey]toolOutcome
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string

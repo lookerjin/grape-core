@@ -1,6 +1,7 @@
 package trpcruntime
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -113,5 +114,65 @@ func TestUsageDetailsPreserveUnknown(t *testing.T) {
 	u := publicUsage(&model.Usage{TotalTokens: 111, PromptTokensDetails: model.PromptTokensDetails{CachedTokens: 12}, CompletionTokensDetails: model.CompletionTokensDetails{ReasoningTokens: 3}})
 	if u.Source != "provider" || *u.CacheReadTokens != 12 || *u.ReasoningTokens != 3 || u.CacheWriteTokens != nil {
 		t.Fatal(u)
+	}
+}
+
+func TestConvertToolOutcomesPreserveContentTruncationAndRedaction(t *testing.T) {
+	c := newConverter("run", "sess", 24, []string{"sk-secret-token"})
+	okFalse := false
+	errTrue := true
+	toolEvt := &event.Event{
+		Response: &model.Response{
+			Object: model.ObjectTypeToolResponse,
+			Choices: []model.Choice{
+				{Message: model.Message{Role: model.RoleTool, ToolName: "echo", ToolID: "c-ok", Content: "same"}},
+				{Message: model.Message{Role: model.RoleTool, ToolName: "echo", ToolID: "c-empty", Content: ""}},
+				{Message: model.Message{Role: model.RoleTool, ToolName: "echo", ToolID: "c-trunc", Content: "sk-secret-token-and-very-long-failure-payload"}},
+				{Message: model.Message{Role: model.RoleTool, ToolName: "echo", ToolID: "c-trans", Content: "tool execution error: dial sk-secret-token failed"}},
+				{Message: model.Message{Role: model.RoleTool, ToolName: "local", ToolID: "c-plain", Content: "same"}},
+			},
+		},
+		RequestID: "run",
+	}
+	if err := event.SetExtension(toolEvt, toolOutcomesExtensionKey, map[string]toolOutcome{
+		"c-ok":    {Status: agent.ToolStatusOK, IsError: &okFalse},
+		"c-empty": {Status: agent.ToolStatusResultError, IsError: &errTrue, Error: mcpResultErrorMessage},
+		"c-trunc": {Status: agent.ToolStatusResultError, IsError: &errTrue, Error: mcpResultErrorMessage},
+		"c-trans": {Status: agent.ToolStatusTransportError, Error: "dial sk-secret-token failed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := c.convert(toolEvt)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 tool_end events, got %d", len(got))
+	}
+	byID := map[string]agent.ToolPayload{}
+	for _, ev := range got {
+		if ev.Kind != agent.EventToolEnd {
+			t.Fatalf("unexpected kind %s", ev.Kind)
+		}
+		var body agent.ToolPayload
+		if err := json.Unmarshal(ev.Payload, &body); err != nil {
+			t.Fatal(err)
+		}
+		if ev.ToolCallID != body.CallID {
+			t.Fatalf("tool_call_id mismatch: %q vs %q", ev.ToolCallID, body.CallID)
+		}
+		byID[body.CallID] = body
+	}
+	if p := byID["c-ok"]; p.Status != agent.ToolStatusOK || p.IsError == nil || *p.IsError || p.Error != "" || string(p.Result) != `"same"` {
+		t.Fatalf("c-ok: %+v", p)
+	}
+	if p := byID["c-empty"]; p.Status != agent.ToolStatusResultError || p.IsError == nil || !*p.IsError || p.Error == "" || string(p.Result) != `""` {
+		t.Fatalf("c-empty: %+v", p)
+	}
+	if p := byID["c-trunc"]; p.Status != agent.ToolStatusResultError || p.IsError == nil || !*p.IsError || p.Error == "" || !p.Truncated || contains(string(p.Result), "sk-secret-token") {
+		t.Fatalf("c-trunc: %+v", p)
+	}
+	if p := byID["c-trans"]; p.Status != agent.ToolStatusTransportError || p.IsError != nil || p.Error == "" || contains(p.Error, "sk-secret-token") || contains(string(p.Result), "sk-secret-token") {
+		t.Fatalf("c-trans: %+v", p)
+	}
+	if p := byID["c-plain"]; p.Status != "" || p.IsError != nil || p.Error != "" || string(p.Result) != `"same"` {
+		t.Fatalf("c-plain: %+v", p)
 	}
 }
