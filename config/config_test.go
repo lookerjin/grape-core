@@ -181,3 +181,64 @@ func TestNilBudgetDefaultsAndExplicitZeroStaysUnlimited(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadPluginComponentsMergeAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	workspace := filepath.Join(dir, "workspace.yaml")
+	if err := os.WriteFile(user, []byte(`
+plugins:
+  enabled: [demo]
+  components:
+    demo/skill/review: false
+    demo/rule/style: false
+    demo/hook/hooks: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workspace, []byte(`
+plugins:
+  components:
+    demo/rule/style: true
+    demo/hook/hooks: false
+    demo/mcp/api: false
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		cfg, err := Load(user, workspace)
+		if err != nil {
+			t.Fatalf("load #%d: %v", i+1, err)
+		}
+		want := map[string]bool{
+			"demo/skill/review": false,
+			"demo/rule/style":   true,
+			"demo/hook/hooks":   false,
+			"demo/mcp/api":      false,
+		}
+		if len(cfg.Plugins.Components) != len(want) {
+			t.Fatalf("components %#v", cfg.Plugins.Components)
+		}
+		for k, v := range want {
+			got, ok := cfg.Plugins.Components[k]
+			if !ok || got != v {
+				t.Fatalf("component %q = (%v, %v), want (%v, true)", k, got, ok, v)
+			}
+		}
+	}
+
+	for _, bad := range []string{
+		"demo/skill",
+		"demo/unknown/review",
+		"../demo/skill/review",
+		"demo/skill/",
+		"/skill/review",
+		"demo/skill/ review",
+	} {
+		cfg := Default()
+		cfg.Plugins.Components = map[string]bool{bad: false}
+		if err := cfg.Validate(); err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+			t.Fatalf("expected invalid config for %q, got %v", bad, err)
+		}
+	}
+}

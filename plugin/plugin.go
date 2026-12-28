@@ -64,6 +64,9 @@ type Record struct {
 type Resolved struct {
 	Plugins    []Record
 	Components []Component
+	// Statuses lists every discovered component across installed plugins with
+	// its stable identifier, effective enabled state, and inactive reason.
+	Statuses []ComponentStatus
 	// Deprecated: retained for source compatibility.
 	DiscoveryOnly []Kind
 }
@@ -177,62 +180,7 @@ func (m *Manager) Uninstall(name string) error {
 
 // Resolve returns enabled plugins. policy is error, earliest, or latest.
 func Resolve(records []Record, policy string) (Resolved, error) {
-	if policy == "" {
-		policy = "error"
-	}
-	var enabled []Record
-	for _, rec := range records {
-		if rec.Enabled {
-			enabled = append(enabled, rec)
-		}
-	}
-	sort.Slice(enabled, func(i, j int) bool { return enabled[i].Name < enabled[j].Name })
-	seen := map[string]Component{}
-	var components []Component
-	for _, rec := range enabled {
-		comps := append([]Component(nil), rec.Components...)
-		sort.Slice(comps, func(i, j int) bool {
-			if comps[i].Kind == comps[j].Kind {
-				return comps[i].Name < comps[j].Name
-			}
-			return comps[i].Kind < comps[j].Kind
-		})
-		for _, comp := range comps {
-			comp.Plugin = rec.Name
-			key := string(comp.Kind) + "\x00" + comp.Name
-			prev, ok := seen[key]
-			if !ok {
-				seen[key] = comp
-				components = append(components, comp)
-				continue
-			}
-			switch policy {
-			case "error":
-				return Resolved{}, fmt.Errorf("%w: %s %s from %s and %s", ErrConflict, comp.Kind, comp.Name, prev.Path, comp.Path)
-			case "earliest":
-				continue
-			case "latest":
-				seen[key] = comp
-				for i := range components {
-					if string(components[i].Kind)+"\x00"+components[i].Name == key {
-						components[i] = comp
-					}
-				}
-			default:
-				return Resolved{}, fmt.Errorf("unknown conflict policy %q", policy)
-			}
-		}
-	}
-	sort.Slice(components, func(i, j int) bool {
-		if components[i].Kind == components[j].Kind {
-			return components[i].Name < components[j].Name
-		}
-		return components[i].Kind < components[j].Kind
-	})
-	return Resolved{
-		Plugins:    enabled,
-		Components: components,
-	}, nil
+	return ResolveWithOptions(records, ResolveOptions{Policy: policy})
 }
 
 func (m *Manager) installTree(src, sourceLabel, revision string) (*Record, error) {

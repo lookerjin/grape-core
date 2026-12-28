@@ -180,6 +180,11 @@ func (c Config) Validate() error {
 	default:
 		return agent.Invalid("plugins.conflict", fmt.Errorf("unsupported conflict policy %q", c.Plugins.Conflict))
 	}
+	for id := range c.Plugins.Components {
+		if err := checkPluginComponentID(id); err != nil {
+			return agent.Invalid("plugins.components", err)
+		}
+	}
 	for _, raw := range []string{c.Model.Timeout, c.Hooks.Timeout} {
 		if _, err := Duration(raw); err != nil {
 			return agent.Invalid("timeout", err)
@@ -224,6 +229,26 @@ func checkHeaderValue(key, value string) error {
 		return nil
 	}
 	return agent.Invalid("mcp.headers."+key, fmt.Errorf("header values must be env:NAME, file:PATH, or ${NAME} references"))
+}
+
+func checkPluginComponentID(raw string) error {
+	parts := strings.SplitN(raw, "/", 3)
+	if len(parts) != 3 {
+		return fmt.Errorf("invalid plugin component id %q: expected <plugin>/<kind>/<name>", raw)
+	}
+	pluginName, kind, name := parts[0], parts[1], parts[2]
+	if pluginName == "" || strings.TrimSpace(pluginName) != pluginName || pluginName == "." || pluginName == ".." || strings.Contains(pluginName, `\`) {
+		return fmt.Errorf("invalid plugin component id %q: invalid plugin name", raw)
+	}
+	switch kind {
+	case "skill", "mcp", "hook", "rule", "command", "agent":
+	default:
+		return fmt.Errorf("invalid plugin component id %q: unsupported kind %q", raw, kind)
+	}
+	if name == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("invalid plugin component id %q: empty component name", raw)
+	}
+	return nil
 }
 
 // RedactedYAML returns YAML with secrets removed.

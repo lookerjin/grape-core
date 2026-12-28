@@ -112,10 +112,14 @@ type SkillsConfig struct {
 
 // PluginsConfig lists plugin roots and which installed plugins are enabled.
 // Conflict is "error" (default), "earliest", or "latest".
+// Components sets per-component enable/disable overrides keyed by
+// "<plugin>/<kind>/<name>". A disabled parent plugin always takes precedence,
+// and enabling a component never grants MCP, hook, host-execution, or tool permissions.
 type PluginsConfig struct {
 	AllowBuiltinTools map[string][]string `yaml:"allow_builtin_tools"`
 	Dirs              []string            `yaml:"dirs"`
 	Enabled           []string            `yaml:"enabled"`
+	Components        map[string]bool     `yaml:"components"`
 	Conflict          string              `yaml:"conflict"`
 }
 
