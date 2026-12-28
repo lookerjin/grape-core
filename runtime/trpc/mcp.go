@@ -201,8 +201,8 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 	}
 	options := []trpcmcp.ToolSetOption{trpcmcp.WithName(server.Name)}
 	if cfg.Transport == "streamable" {
-		// v0.0.20 races its background GET listener with tool discovery.
-		// Grape consumes tool responses on POST and has no notification listener.
+		// Grape consumes tool responses on POST and has no notification listener,
+		// so keep the optional background GET SSE listener disabled.
 		options = append(options, trpcmcp.WithMCPOptions(mcpclient.WithClientGetSSEEnabled(false)))
 	}
 	set := trpcmcp.NewMCPToolSet(cfg, options...)

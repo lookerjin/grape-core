@@ -164,3 +164,123 @@ func TestPerRunReasoningOnNativeWire(t *testing.T) {
 		})
 	}
 }
+
+func TestChatCompletionsCacheUsage(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		stream    bool
+		usageJSON string
+	}{
+		{
+			name:      "non_streaming_details",
+			stream:    false,
+			usageJSON: `{"prompt_tokens":65,"completion_tokens":12,"total_tokens":77,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":11}}`,
+		},
+		{
+			name:      "streaming_details",
+			stream:    true,
+			usageJSON: `{"prompt_tokens":65,"completion_tokens":12,"total_tokens":77,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":11}}`,
+		},
+		{
+			name:      "non_streaming_top_level",
+			stream:    false,
+			usageJSON: `{"prompt_tokens":65,"completion_tokens":12,"total_tokens":77,"prompt_tokens_details":{"cached_tokens":7},"cache_write_tokens":11}`,
+		},
+		{
+			name:      "streaming_top_level",
+			stream:    true,
+			usageJSON: `{"prompt_tokens":65,"completion_tokens":12,"total_tokens":77,"prompt_tokens_details":{"cached_tokens":7},"cache_write_tokens":11}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				var req struct {
+					Stream bool `json:"stream"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode request: %v", err)
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if req.Stream != tc.stream {
+					t.Errorf("request stream=%t, want %t", req.Stream, tc.stream)
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"cached \"},\"finish_reason\":null}]}\n\n")
+					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\n")
+					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"demo\",\"choices\":[],\"usage\":%s}\n\n", tc.usageJSON)
+					fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"id":"chatcmpl-cache","object":"chat.completion","created":1700000000,"model":"demo","choices":[{"index":0,"message":{"role":"assistant","content":"cached reply"},"finish_reason":"stop"}],"usage":%s}`, tc.usageJSON)
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			reg, err := infra.Open(infra.Options{
+				Scope:             infra.Scope{App: "cache-usage", User: "user"},
+				Database:          filepath.Join(dir, "models.db"),
+				Store:             &infra.MemoryStore{},
+				AllowLoopbackHTTP: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+
+			cfg := config.Default()
+			cfg.Model.Generation.Stream = boolPtr(tc.stream)
+			rt, err := New(Options{AppName: "cache-usage", Config: &cfg, DataDir: dir, ModelRegistry: reg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+
+			conn, err := reg.AddKey(ctx, infra.Provider{ID: "fixture", Protocol: infra.Chat, Endpoint: server.URL}, "chat", "test-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := rt.Start(ctx, agent.RunRequest{
+				UserID:    "user",
+				SessionID: "sess-" + tc.name,
+				Message:   "hello",
+				ModelRef:  &agent.ModelRef{ConnectionID: conn.ID, ModelID: "demo"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := collect(t, h)
+			if status := h.Status(); status.Status != "completed" {
+				t.Fatalf("status=%+v", status)
+			}
+			var got *agent.Usage
+			for _, ev := range events {
+				if ev.Usage != nil {
+					got = ev.Usage
+				}
+			}
+			if got == nil {
+				t.Fatalf("expected provider usage in events, got %#v", events)
+			}
+			if got.Source != "provider" || got.PromptTokens != 65 || got.CompletionTokens != 12 || got.TotalTokens != 77 {
+				t.Fatalf("unexpected usage totals: %+v", got)
+			}
+			if got.CacheReadTokens == nil || *got.CacheReadTokens != 7 {
+				t.Fatalf("cache_read_tokens=%v, want 7 (usage=%+v)", got.CacheReadTokens, got)
+			}
+			if got.CacheWriteTokens == nil || *got.CacheWriteTokens != 11 {
+				t.Fatalf("cache_write_tokens=%v, want 11 (usage=%+v)", got.CacheWriteTokens, got)
+			}
+		})
+	}
+}
