@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/redact"
 	"github.com/lookerjin/grape-core/mcp"
@@ -19,6 +22,23 @@ import (
 	trpcmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 	mcpclient "trpc.group/trpc-go/trpc-mcp-go"
 )
+
+func bindingFromConfig(b *config.MCPCredentialBinding) *mcp.CredentialBinding {
+	if b == nil {
+		return nil
+	}
+	out := &mcp.CredentialBinding{
+		Server:        b.Server,
+		Transport:     b.Transport,
+		Endpoint:      b.Endpoint,
+		Scope:         b.Scope,
+		CredentialRef: b.CredentialRef,
+	}
+	if b.HeaderRefs != nil {
+		out.HeaderRefs = maps.Clone(b.HeaderRefs)
+	}
+	return out
+}
 
 func serversFromConfig(cfg config.Config) ([]mcp.Server, error) {
 	var out []mcp.Server
@@ -32,18 +52,19 @@ func serversFromConfig(cfg config.Config) ([]mcp.Server, error) {
 			return nil, err
 		}
 		out = append(out, mcp.Server{
-			Name:          item.Name,
-			Transport:     item.Transport,
-			Command:       item.Command,
-			Args:          append([]string(nil), item.Args...),
-			URL:           item.URL,
-			Headers:       item.Headers,
-			CredentialRef: item.CredentialRef,
-			Enabled:       enabled,
-			Timeout:       timeout,
-			Source:        "config",
-			Trust:         item.Trust,
-			Level:         item.Level,
+			Name:              item.Name,
+			Transport:         item.Transport,
+			Command:           item.Command,
+			Args:              append([]string(nil), item.Args...),
+			URL:               item.URL,
+			Headers:           item.Headers,
+			CredentialRef:     item.CredentialRef,
+			CredentialBinding: bindingFromConfig(item.CredentialBinding),
+			Enabled:           enabled,
+			Timeout:           timeout,
+			Source:            "config",
+			Trust:             item.Trust,
+			Level:             item.Level,
 		})
 	}
 	return out, nil
@@ -161,6 +182,12 @@ func (rt *Runtime) headerPolicy(server mcp.Server) mcp.HeaderPolicy {
 }
 
 func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet, error) {
+	// Validate server identity, transport, endpoint equivalence/scope, and
+	// credential reference bindings before resolving any secret material.
+	guardScope, err := mcp.AuthorizeEndpoint(server)
+	if err != nil {
+		return nil, agent.Wrap(agent.ErrPermissionDenied, "mcp "+server.Name, err)
+	}
 	policy := rt.headerPolicy(server)
 	headers, secrets, err := mcp.ResolveHeaders(server.Headers, policy)
 	if err != nil {
@@ -200,10 +227,23 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 		cfg.Timeout = 20 * time.Second
 	}
 	options := []trpcmcp.ToolSetOption{trpcmcp.WithName(server.Name)}
-	if cfg.Transport == "streamable" {
-		// Grape consumes tool responses on POST and has no notification listener,
-		// so keep the optional background GET SSE listener disabled.
-		options = append(options, trpcmcp.WithMCPOptions(mcpclient.WithClientGetSSEEnabled(false)))
+	if !isStdio(server) {
+		var mcpOpts []mcpclient.ClientOption
+		if guardScope != nil {
+			// Wrap the default HTTPReqHandler so observability layers (e.g.
+			// startup probes) compose onto this single handler chain.
+			mcpOpts = append(mcpOpts, mcpclient.WithHTTPReqHandler(
+				newEndpointGuardHandler(mcpclient.NewDefaultHTTPReqHandler(), *guardScope),
+			))
+		}
+		if cfg.Transport == "streamable" {
+			// Grape consumes tool responses on POST and has no notification listener,
+			// so keep the optional background GET SSE listener disabled.
+			mcpOpts = append(mcpOpts, mcpclient.WithClientGetSSEEnabled(false))
+		}
+		if len(mcpOpts) > 0 {
+			options = append(options, trpcmcp.WithMCPOptions(mcpOpts...))
+		}
 	}
 	set := trpcmcp.NewMCPToolSet(cfg, options...)
 	if err := set.Init(ctx); err != nil {
@@ -211,6 +251,48 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 		return nil, fmt.Errorf("mcp %s: %w", server.Name, err)
 	}
 	return set, nil
+}
+
+// endpointGuardHandler enforces the authorized endpoint scope on every outbound
+// HTTP request (covering streamable requests, SSE GET, and SSE post-init POST
+// endpoints) and on every HTTP redirect before credentials can be transmitted.
+type endpointGuardHandler struct {
+	base  mcpclient.HTTPReqHandler
+	scope mcp.EndpointScope
+}
+
+func newEndpointGuardHandler(base mcpclient.HTTPReqHandler, scope mcp.EndpointScope) *endpointGuardHandler {
+	if base == nil {
+		base = mcpclient.NewDefaultHTTPReqHandler()
+	}
+	return &endpointGuardHandler{base: base, scope: scope}
+}
+
+func (h *endpointGuardHandler) Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, mcp.ErrEndpointNotAllowed
+	}
+	if err := h.scope.AllowURL(req.URL); err != nil {
+		return nil, err
+	}
+	guardedClient := &http.Client{}
+	if client != nil {
+		*guardedClient = *client
+	}
+	priorCheck := guardedClient.CheckRedirect
+	guardedClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if err := h.scope.AllowURL(nextReq.URL); err != nil {
+			return err
+		}
+		if priorCheck != nil {
+			return priorCheck(nextReq, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return h.base.Handle(ctx, guardedClient, req)
 }
 
 // minimalStdioEnv launches the server via env -i so the process does not

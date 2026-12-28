@@ -119,18 +119,31 @@ type PluginsConfig struct {
 	Conflict          string              `yaml:"conflict"`
 }
 
+// MCPCredentialBinding records user authorization binding one server's
+// credential reference(s) to an explicit transport and endpoint scope.
+// It stores only references and endpoint metadata, never secret material.
+type MCPCredentialBinding struct {
+	Server        string            `yaml:"server" json:"server"`
+	Transport     string            `yaml:"transport" json:"transport"`
+	Endpoint      string            `yaml:"endpoint" json:"endpoint"`
+	Scope         string            `yaml:"scope,omitempty" json:"scope,omitempty"`
+	CredentialRef string            `yaml:"credential_ref,omitempty" json:"credential_ref,omitempty"`
+	HeaderRefs    map[string]string `yaml:"header_refs,omitempty" json:"header_refs,omitempty"`
+}
+
 // MCPServerConfig is one MCP server. Header values and credentials are
 // references such as "env:NAME", not secret material.
 type MCPServerConfig struct {
-	Name          string            `yaml:"name"`
-	Transport     string            `yaml:"transport"`
-	Command       string            `yaml:"command"`
-	Args          []string          `yaml:"args"`
-	URL           string            `yaml:"url"`
-	Headers       map[string]string `yaml:"headers"`
-	CredentialRef string            `yaml:"credential_ref"`
-	Enabled       *bool             `yaml:"enabled"`
-	Timeout       string            `yaml:"timeout"`
+	Name              string                `yaml:"name"`
+	Transport         string                `yaml:"transport"`
+	Command           string                `yaml:"command"`
+	Args              []string              `yaml:"args"`
+	URL               string                `yaml:"url"`
+	Headers           map[string]string     `yaml:"headers"`
+	CredentialRef     string                `yaml:"credential_ref"`
+	CredentialBinding *MCPCredentialBinding `yaml:"credential_binding,omitempty"`
+	Enabled           *bool                 `yaml:"enabled"`
+	Timeout           string                `yaml:"timeout"`
 	// Trust must be "host" before a stdio server is launched. Stdio MCP
 	// runs on the host with isolation none; it is not the managed sandbox.
 	Trust string `yaml:"trust"`

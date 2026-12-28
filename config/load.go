@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -197,6 +198,14 @@ func (c Config) Validate() error {
 				return err
 			}
 		}
+		if err := checkCredentialBinding(srv.CredentialBinding); err != nil {
+			return err
+		}
+	}
+	for _, grant := range c.MCP.AllowPluginServers {
+		if err := checkCredentialBinding(grant.CredentialBinding); err != nil {
+			return err
+		}
 	}
 	if c.Sandbox.Mode == "external" && strings.TrimSpace(c.Sandbox.Backend) == "" {
 		return agent.Invalid("sandbox.backend", fmt.Errorf("external sandbox requires a named backend"))
@@ -224,6 +233,32 @@ func checkHeaderValue(key, value string) error {
 		return nil
 	}
 	return agent.Invalid("mcp.headers."+key, fmt.Errorf("header values must be env:NAME, file:PATH, or ${NAME} references"))
+}
+
+func checkCredentialBinding(b *MCPCredentialBinding) error {
+	if b == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(b.Scope)) {
+	case "", "exact", "path_prefix", "origin":
+	default:
+		return agent.Invalid("mcp.credential_binding.scope", fmt.Errorf("unsupported scope %q", b.Scope))
+	}
+	if ep := strings.TrimSpace(b.Endpoint); ep != "" {
+		u, err := url.Parse(ep)
+		if err != nil || u.User != nil || u.Fragment != "" || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Hostname() == "" {
+			return agent.Invalid("mcp.credential_binding.endpoint", fmt.Errorf("endpoint must be an http or https URL without userinfo or fragment"))
+		}
+	}
+	if err := checkCredentialRef(b.CredentialRef); err != nil {
+		return err
+	}
+	for k, v := range b.HeaderRefs {
+		if err := checkHeaderValue(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RedactedYAML returns YAML with secrets removed.

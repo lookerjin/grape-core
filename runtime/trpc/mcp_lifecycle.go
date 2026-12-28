@@ -80,6 +80,7 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 		}
 		next.Args = slices.Clone(next.Args)
 		next.Headers = maps.Clone(next.Headers)
+		next.CredentialBinding = next.CredentialBinding.Clone()
 		status.Transport = transportOf(*next)
 		status.Isolation = isolationOf(*next)
 		if next.Enabled {
@@ -91,9 +92,16 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 			if isStdio(*next) && next.Trust != "host" {
 				return agent.ErrPermissionDenied
 			}
+			if err := mcp.CheckReplacementAuthorization(prior, *next); err != nil {
+				return agent.Wrap(agent.ErrPermissionDenied, "mcp "+name, err)
+			}
 			set, e := rt.dialMCP(ctx, *next)
 			if e != nil {
-				return errors.New(redactDetail(e.Error(), rt.secretSnapshot()))
+				msg := redactDetail(e.Error(), rt.secretSnapshot())
+				if errors.Is(e, agent.ErrPermissionDenied) {
+					return agent.Wrap(agent.ErrPermissionDenied, "mcp "+name, errors.New(msg))
+				}
+				return errors.New(msg)
 			}
 			live, status.Tools = newLiveMCP(ctx, set, rt, mcpKind(*next))
 			status.State = "connected"
