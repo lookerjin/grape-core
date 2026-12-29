@@ -207,11 +207,11 @@ func (rt *Runtime) previewManagedFile(
 			preview.BeforeExists = true
 			preview.BeforeDigest = change.Before.Digest()
 			preview.BeforeBytes = len(change.Before.Data)
-		} else if change.After.Exists {
+		} else if change.AfterBytes > 0 {
 			preview.BeforeDigest = change.Before.Digest()
 		}
-		if change.After.Exists {
-			preview.AfterBytes = len(change.After.Data)
+		if change.AfterBytes > 0 {
+			preview.AfterBytes = change.AfterBytes
 		}
 		grant.root = change.Root
 		grant.path = change.Path

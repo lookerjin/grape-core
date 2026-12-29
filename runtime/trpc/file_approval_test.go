@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1021,3 +1022,134 @@ type stubAgent struct {
 }
 
 func (s *stubAgent) Info() trpcagent.Info { return trpcagent.Info{Name: s.name} }
+
+func TestManagedFileApprovalAmplificationRejectedBeforeAllocation(t *testing.T) {
+	ws := t.TempDir()
+	oneMiB := strings.Repeat("a", coding.MaxImageBytes)
+	if err := os.WriteFile(filepath.Join(ws, "amp.txt"), []byte(oneMiB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tenKiB := strings.Repeat("b", 10*1024)
+	calls := []model.ToolCall{
+		// Theoretical ~10 GiB output if strings.Replace ran before size check.
+		makeCall("c-amp-rep", "replace_content", replaceIn{
+			FileName:        "amp.txt",
+			OldString:       "a",
+			NewString:       tenKiB,
+			NumReplacements: coding.MaxImageBytes,
+		}),
+		// Oversized save_file (> 1 MiB) must fail closed without creating big.txt.
+		makeCall("c-amp-save", "save_file", saveIn{
+			FileName:  "big.txt",
+			Contents:  strings.Repeat("z", coding.MaxImageBytes+1),
+			Overwrite: true,
+		}),
+		// Normal write still requires approval and executes cleanly.
+		makeCall("c-ok", "replace_content", replaceIn{
+			FileName:        "ok.txt",
+			OldString:       "hello",
+			NewString:       "world",
+			NumReplacements: 1,
+		}),
+	}
+
+	var got []agent.ApprovalRequest
+	decider := agent.DeciderFunc(func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+		got = append(got, req)
+		return agent.Decision{ID: req.ID, Allow: true}, nil
+	})
+
+	// 1. Direct pre-approval preview check on 1 MiB -> ~10 GiB replace_content
+	//    isolates toolPermission/previewManagedFile allocation cleanly.
+	cfg := quietConfig(t)
+	cfg.Workspace.Root = ws
+	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+	cfg.Approvals.Required = true
+	var directReq agent.ApprovalRequest
+	rtDirect, err := New(Options{
+		Config:  &cfg,
+		Model:   mockmodel.New("direct-amp", mockmodel.Echo),
+		DataDir: t.TempDir(),
+		Decider: agent.DeciderFunc(func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+			directReq = req
+			return agent.Decision{ID: req.ID, Allow: false, Reason: "inspect-only"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtDirect.Close()
+	var replaceTool tool.Tool
+	for _, item := range rtDirect.fileTools(ws, true) {
+		if item.Declaration().Name == "replace_content" {
+			replaceTool = item
+			break
+		}
+	}
+	ampArgs, _ := json.Marshal(replaceIn{
+		FileName:        "amp.txt",
+		OldString:       "a",
+		NewString:       tenKiB,
+		NumReplacements: coding.MaxImageBytes,
+	})
+	st := newRunState("r-amp", "s-amp", agent.ModeDefault)
+	pctx := withState(context.WithValue(context.Background(), workspaceKey{}, ws), st)
+	var m0, m1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	dec, err := rtDirect.toolPermission(pctx, &tool.PermissionRequest{
+		Tool:       replaceTool,
+		ToolName:   "replace_content",
+		ToolCallID: "call-amp-10g",
+		Arguments:  ampArgs,
+	})
+	runtime.ReadMemStats(&m1)
+	directAlloc := m1.TotalAlloc - m0.TotalAlloc
+	if err != nil || dec.Action != tool.PermissionActionDeny {
+		t.Fatalf("expected deny from inspect-only decider, got dec=%+v err=%v", dec, err)
+	}
+	want10G := coding.MaxImageBytes + coding.MaxImageBytes*(len(tenKiB)-1)
+	if directReq.FileChange == nil || directReq.FileChange.Previewable || !directReq.FileChange.Truncated || directReq.FileChange.AfterBytes != want10G {
+		t.Fatalf("unexpected direct amplification preview: %+v", directReq.FileChange)
+	}
+	// Preview of 1 MiB -> 10 GiB must stay near the ~4.5 MiB dir.Image read baseline.
+	if directAlloc > 8*coding.MaxImageBytes {
+		t.Fatalf("direct pre-approval preview amplified memory: %d bytes", directAlloc)
+	}
+	t.Logf("direct pre-approval 10GiB preview TotalAlloc=%dB", directAlloc)
+
+	// 2. Full end-to-end run: invalid/oversized writes fail closed even if approved; normal write succeeds.
+	_, rt := runManagedFileScript(t, ws, nil, nil, calls, decider)
+	defer rt.Close()
+
+	if len(got) != 3 {
+		t.Fatalf("expected 3 approval requests, got %d", len(got))
+	}
+	p0 := got[0].FileChange
+	if p0 == nil || p0.Previewable || p0.Action != agent.FileChangeUnavailable || !p0.Truncated ||
+		!strings.Contains(p0.Reason, "exceeds size limit") || p0.AfterBytes != want10G || p0.BeforeBytes != coding.MaxImageBytes {
+		t.Fatalf("unexpected amplification preview: %+v", p0)
+	}
+	p1 := got[1].FileChange
+	if p1 == nil || p1.Previewable || p1.Action != agent.FileChangeUnavailable || !p1.Truncated ||
+		!strings.Contains(p1.Reason, "exceeds size limit") || p1.AfterBytes != coding.MaxImageBytes+1 {
+		t.Fatalf("unexpected oversized save preview: %+v", p1)
+	}
+	p2 := got[2].FileChange
+	if p2 == nil || !p2.Previewable || p2.Action != agent.FileChangeReplace {
+		t.Fatalf("unexpected normal preview: %+v", p2)
+	}
+
+	if b, err := os.ReadFile(filepath.Join(ws, "amp.txt")); err != nil || len(b) != coding.MaxImageBytes || string(b) != oneMiB {
+		t.Fatalf("amp.txt was mutated: len=%d err=%v", len(b), err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "big.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("big.txt was created: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(ws, "ok.txt")); err != nil || string(b) != "world\n" {
+		t.Fatalf("ok.txt was not updated: %q %v", b, err)
+	}
+}

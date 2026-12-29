@@ -2,8 +2,10 @@ package coding
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -102,6 +104,131 @@ func TestPlanRejectsOversizedAndInvalidInputs(t *testing.T) {
 	if _, err := dir.PlanSave("bad.txt", string([]byte{0xff, 0xfe}), true); err == nil {
 		t.Fatal("expected non-UTF-8 error")
 	}
+}
+
+func TestBoundedReplacedLenOverflowAndBoundaries(t *testing.T) {
+	cases := []struct {
+		name                         string
+		base, oldL, newL, app, limit int
+		wantLen                      int
+		wantOK                       bool
+	}{
+		{"exact-fit-single", MaxImageBytes - 1, 1, 2, 1, MaxImageBytes, MaxImageBytes, true},
+		{"over-by-one", MaxImageBytes, 1, 2, 1, MaxImageBytes, MaxImageBytes + 1, false},
+		{"exact-fit-multi", MaxImageBytes - 6, 1, 3, 3, MaxImageBytes, MaxImageBytes, true},
+		{"over-multi", MaxImageBytes - 6, 1, 3, 4, MaxImageBytes, MaxImageBytes + 2, false},
+		{"shrink-at-limit", MaxImageBytes, 4, 1, 10, MaxImageBytes, MaxImageBytes - 30, true},
+		{"equal-len-at-limit", MaxImageBytes, 3, 3, 100, MaxImageBytes, MaxImageBytes, true},
+		{"overflow-maxint-delta", 10, 1, math.MaxInt, 2, MaxImageBytes, 0, false},
+		{"overflow-maxint-applied", MaxImageBytes, 1, 1024, math.MaxInt, MaxImageBytes, 0, false},
+		{"amplification-10GiB", MaxImageBytes, 1, 10*1024 + 1, MaxImageBytes, MaxImageBytes, MaxImageBytes + MaxImageBytes*10*1024, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLen, gotOK := boundedReplacedLen(tc.base, tc.oldL, tc.newL, tc.app, tc.limit)
+			if gotOK != tc.wantOK || gotLen != tc.wantLen {
+				t.Fatalf("boundedReplacedLen(%d,%d,%d,%d,%d) = (%d,%v), want (%d,%v)",
+					tc.base, tc.oldL, tc.newL, tc.app, tc.limit, gotLen, gotOK, tc.wantLen, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPlanRejectsAmplificationBeforeAllocation(t *testing.T) {
+	root := t.TempDir()
+	dir, err := OpenDirectory(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	// Non-overlapping count and numReplacements boundary:
+	// "aaaa" has 2 non-overlapping matches of "aa" (not 3).
+	nearCap := strings.Repeat("x", MaxImageBytes-4) + "aaaa"
+	if err := os.WriteFile(filepath.Join(root, "overlap.txt"), []byte(nearCap), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Replace 1 of 2 matches with "aaa" (+1 byte -> MaxImageBytes+1) fails.
+	if p, err := dir.PlanReplace("overlap.txt", "aa", "aaa", 0); !errors.Is(err, ErrImageTooLarge) || p.After.Data != nil || p.AfterBytes != MaxImageBytes+1 {
+		t.Fatalf("expected non-positive numReplacements=1 to fail at +1 byte, got plan=%+v err=%v", p, err)
+	}
+	// Equal-length replace on 1 MiB file succeeds (both non-overlapping matches).
+	if p, err := dir.PlanReplace("overlap.txt", "aa", "bb", 10); err != nil || len(p.After.Data) != MaxImageBytes || !strings.HasSuffix(string(p.After.Data), "bbbb") {
+		t.Fatalf("equal-length replace at MaxImageBytes failed: err=%v len=%d", err, len(p.After.Data))
+	}
+	// Shrinking replace on 1 MiB file succeeds.
+	if p, err := dir.PlanReplace("overlap.txt", "aa", "b", 10); err != nil || len(p.After.Data) != MaxImageBytes-2 || !strings.HasSuffix(string(p.After.Data), "bb") {
+		t.Fatalf("shrinking replace at MaxImageBytes failed: err=%v len=%d", err, len(p.After.Data))
+	}
+	// numReplacements caps amplification: 2 matches, allow +1 byte on MaxImageBytes-1 file only if n=1.
+	exactMinusOne := strings.Repeat("x", MaxImageBytes-5) + "aaaa"
+	if err := os.WriteFile(filepath.Join(root, "cap.txt"), []byte(exactMinusOne), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := dir.PlanReplace("cap.txt", "aa", "aaa", 1); err != nil || len(p.After.Data) != MaxImageBytes {
+		t.Fatalf("n=1 exact boundary failed: err=%v len=%d", err, len(p.After.Data))
+	}
+	if p, err := dir.PlanReplace("cap.txt", "aa", "aaa", 2); !errors.Is(err, ErrImageTooLarge) || p.After.Data != nil || p.AfterBytes != MaxImageBytes+1 {
+		t.Fatalf("n=2 over boundary expected ErrImageTooLarge without alloc: plan=%+v err=%v", p, err)
+	}
+
+	// Exact 1 MiB -> 2 MiB and 1 MiB -> ~10 GiB amplification must reject BEFORE allocating replacement output.
+	oneMiB := strings.Repeat("a", MaxImageBytes)
+	if err := os.WriteFile(filepath.Join(root, "amp.txt"), []byte(oneMiB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tenKiB := strings.Repeat("b", 10*1024)
+
+	var m0, m1 runtime.MemStats
+	// Measure baseline dir.Image allocation (io.ReadAll doubling for 1 MiB).
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	if _, err := dir.Image("amp.txt"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&m1)
+	baseAlloc := m1.TotalAlloc - m0.TotalAlloc
+
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	plan2M, err := dir.PlanReplace("amp.txt", "a", "aa", MaxImageBytes)
+	runtime.ReadMemStats(&m1)
+	alloc2M := m1.TotalAlloc - m0.TotalAlloc
+	if !errors.Is(err, ErrImageTooLarge) || plan2M.After.Data != nil || plan2M.AfterBytes != 2*MaxImageBytes {
+		t.Fatalf("1MiB->2MiB expected ErrImageTooLarge without After.Data: afterLen=%d afterBytes=%d err=%v", len(plan2M.After.Data), plan2M.AfterBytes, err)
+	}
+	if alloc2M > baseAlloc+(256<<10) {
+		t.Fatalf("1MiB->2MiB allocated %d bytes over baseline %d bytes", alloc2M, baseAlloc)
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	plan10G, err := dir.PlanReplace("amp.txt", "a", tenKiB, MaxImageBytes)
+	runtime.ReadMemStats(&m1)
+	alloc10G := m1.TotalAlloc - m0.TotalAlloc
+	want10G := MaxImageBytes + MaxImageBytes*(len(tenKiB)-1)
+	if !errors.Is(err, ErrImageTooLarge) || plan10G.After.Data != nil || plan10G.AfterBytes != want10G {
+		t.Fatalf("1MiB->10GiB expected ErrImageTooLarge without After.Data: afterLen=%d afterBytes=%d want=%d err=%v", len(plan10G.After.Data), plan10G.AfterBytes, want10G, err)
+	}
+	if alloc10G > baseAlloc+(256<<10) {
+		t.Fatalf("1MiB->10GiB amplified allocation: %d bytes vs baseline %d bytes", alloc10G, baseAlloc)
+	}
+
+	// PlanSave must also reject oversized contents BEFORE allocating []byte(contents).
+	hugeSave := strings.Repeat("z", 4*MaxImageBytes)
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	planSave, err := dir.PlanSave("huge_save.txt", hugeSave, true)
+	runtime.ReadMemStats(&m1)
+	allocSave := m1.TotalAlloc - m0.TotalAlloc
+	if !errors.Is(err, ErrImageTooLarge) || planSave.After.Data != nil || planSave.AfterBytes != len(hugeSave) {
+		t.Fatalf("PlanSave over limit expected ErrImageTooLarge without After.Data: afterLen=%d afterBytes=%d err=%v", len(planSave.After.Data), planSave.AfterBytes, err)
+	}
+	if allocSave > 256<<10 {
+		t.Fatalf("PlanSave allocated %d bytes for oversized new file (expected <256 KiB)", allocSave)
+	}
+	t.Logf("alloc evidence: image_baseline=%dB plan_replace_2MiB=%dB plan_replace_10GiB=%dB plan_save_4MiB=%dB",
+		baseAlloc, alloc2M, alloc10G, allocSave)
 }
 
 func TestUnifiedDiffEdgeCasesAndScale(t *testing.T) {
