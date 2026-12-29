@@ -160,10 +160,6 @@ func Open(o Options) (*Registry, error) {
 		db.Close()
 		return nil, e
 	}
-	if e = ensureObservationOwner(db); e != nil {
-		db.Close()
-		return nil, e
-	}
 	if o.Store == nil {
 		o.Store = Keychain{}
 	}
@@ -207,37 +203,6 @@ func ensureDefaultRevision(db *sql.DB) error {
 	}
 	if !exists {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE model_defaults ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// Upgrade legacy (connection, model) observations non-destructively to (connection, owner, model).
-// Existing rows without an owner receive owner='' so they are never treated as verified for any active identity.
-func ensureObservationOwner(db *sql.DB) error {
-	ctx := context.Background()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var exists bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info('model_observations') WHERE name='owner')").Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		if _, err := tx.ExecContext(ctx, `
-			CREATE TABLE model_observations_v2 (
-				connection TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL,
-				observed TEXT NOT NULL, status TEXT NOT NULL,
-				PRIMARY KEY(connection,owner,model)
-			);
-			INSERT INTO model_observations_v2(connection,owner,model,observed,status)
-			SELECT COALESCE(connection,''), '', COALESCE(model,''), COALESCE(observed,''), COALESCE(status,'')
-			FROM model_observations;
-			DROP TABLE model_observations;
-			ALTER TABLE model_observations_v2 RENAME TO model_observations;`); err != nil {
 			return err
 		}
 	}
