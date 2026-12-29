@@ -403,6 +403,9 @@ func (r *Registry) expireToken(ctx context.Context, c Connection, rejected strin
 }
 
 // CredentialStatus reports local readiness without contacting an endpoint or rotating tokens.
+// For ChatGPT connections, it distinguishes authorization_pending (initial registration without
+// completed login), signed_out (explicit sign-out), reauth_required (invalidated authorization),
+// sharing_disabled, refresh_required, ready, disabled, and missing.
 func (r *Registry) CredentialStatus(ctx context.Context, id string) (string, error) {
 	c, env, e := r.connection(ctx, r.db, id)
 	if e != nil {
