@@ -36,36 +36,90 @@ func (rt *Runtime) collectExtensions(listPlugins func() ([]plugin.Record, error)
 		if err != nil {
 			return err
 		}
-		if len(rt.cfg.Plugins.Enabled) > 0 {
-			allow := map[string]bool{}
-			for _, name := range rt.cfg.Plugins.Enabled {
-				allow[name] = true
+		var (
+			hookSpecs  []hooks.Spec
+			mcpCache   = map[string][]mcp.Server{}
+			mcpServers []mcp.Server
+		)
+		loadMCP := func(path string) ([]mcp.Server, error) {
+			if cached, ok := mcpCache[path]; ok {
+				return cached, nil
 			}
-			for i := range records {
-				records[i].Enabled = records[i].Enabled && allow[records[i].Name]
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
 			}
+			servers, err := mcp.ParseClaudeConfig(raw, path)
+			if err != nil {
+				return nil, err
+			}
+			mcpCache[path] = servers
+			return servers, nil
 		}
-		resolved, err := plugin.Resolve(records, rt.cfg.Plugins.Conflict)
+		resolved, err := plugin.ResolveWithOptions(records, plugin.ResolveOptions{
+			Policy:         rt.cfg.Plugins.Conflict,
+			EnabledPlugins: rt.cfg.Plugins.Enabled,
+			Components:     rt.cfg.Plugins.Components,
+			Authorize: func(comp plugin.Component) (plugin.ComponentReason, error) {
+				switch comp.Kind {
+				case plugin.KindHook:
+					if !hookAllowed(rt.cfg.Hooks.Allow, comp.Name) {
+						return plugin.ReasonUnauthorizedHook, nil
+					}
+					specs, err := hooks.Load(comp.Path)
+					if err != nil {
+						return "", err
+					}
+					hookSpecs = append(hookSpecs, specs...)
+					return plugin.ReasonActive, nil
+				case plugin.KindMCP:
+					servers, err := loadMCP(comp.Path)
+					if err != nil {
+						return "", err
+					}
+					serverName := comp.ComponentID().Name
+					for _, server := range servers {
+						if server.Name != serverName {
+							continue
+						}
+						server.PluginKey = comp.Name
+						grant, allowed := rt.cfg.MCP.AllowPluginServers.Get(comp.Name)
+						if !allowed {
+							mcpServers = append(mcpServers, server)
+							return plugin.ReasonUnauthorizedMCP, nil
+						}
+						server.Enabled = true
+						if grant.Trust == "host" {
+							server.Trust = "host"
+						}
+						server.CredentialBinding = bindingFromConfig(grant.CredentialBinding)
+						mcpServers = append(mcpServers, server)
+						if isStdio(server) && server.Trust != "host" {
+							return plugin.ReasonUntrustedMCPHost, nil
+						}
+						if _, err := mcp.AuthorizeEndpoint(server); err != nil {
+							return plugin.ReasonUnauthorizedMCP, nil
+						}
+						return plugin.ReasonActive, nil
+					}
+					return plugin.ReasonUnauthorizedMCP, nil
+				default:
+					return plugin.ReasonActive, nil
+				}
+			},
+		})
 		if err != nil {
 			return err
 		}
 		rt.resolved = resolved
-		var hookSpecs []hooks.Spec
+		rt.pluginHooks = hookSpecs
+		rt.mcpServers = append(rt.mcpServers, mcpServers...)
 		for _, comp := range resolved.Components {
 			switch comp.Kind {
 			case plugin.KindSkill:
 				rt.skillRoots = append(rt.skillRoots, comp.Path)
 			case plugin.KindRule:
 				rt.ruleSources = append(rt.ruleSources, rules.Source{Name: "plugin:" + comp.Name, Path: comp.Path})
-			case plugin.KindHook:
-				if !hookAllowed(rt.cfg.Hooks.Allow, comp.Name) {
-					continue
-				}
-				specs, err := hooks.Load(comp.Path)
-				if err != nil {
-					return err
-				}
-				hookSpecs = append(hookSpecs, specs...)
 			case plugin.KindCommand, plugin.KindAgent:
 				d, err := plugin.ParseDefinition(comp)
 				if err != nil {
@@ -77,36 +131,8 @@ func (rt *Runtime) collectExtensions(listPlugins func() ([]plugin.Record, error)
 					}
 				}
 				rt.definitions = append(rt.definitions, d)
-			case plugin.KindMCP:
-				raw, err := os.ReadFile(comp.Path)
-				if err != nil {
-					return err
-				}
-				servers, err := mcp.ParseClaudeConfig(raw, comp.Path)
-				if err != nil {
-					return err
-				}
-				serverName := comp.Name
-				if i := strings.LastIndex(comp.Name, "/"); i >= 0 {
-					serverName = comp.Name[i+1:]
-				}
-				for _, server := range servers {
-					if server.Name != serverName {
-						continue
-					}
-					server.PluginKey = comp.Name
-					if grant, ok := rt.cfg.MCP.AllowPluginServers.Get(comp.Name); ok {
-						server.Enabled = true
-						if grant.Trust == "host" {
-							server.Trust = "host"
-						}
-						server.CredentialBinding = bindingFromConfig(grant.CredentialBinding)
-					}
-					rt.mcpServers = append(rt.mcpServers, server)
-				}
 			}
 		}
-		rt.pluginHooks = hookSpecs
 	}
 	hookSpecs := append([]hooks.Spec{}, rt.pluginHooks...)
 	hookSpecs = append(hookSpecs, rt.grantedHooks...)
@@ -217,7 +243,19 @@ func (rt *Runtime) skillRepository() (trpcskill.Repository, error) {
 }
 
 // Plugins returns the component snapshot captured when the runtime was built.
-func (rt *Runtime) Plugins() plugin.Resolved { return rt.resolved }
+func (rt *Runtime) Plugins() plugin.Resolved {
+	out := plugin.Resolved{
+		Plugins:       make([]plugin.Record, len(rt.resolved.Plugins)),
+		Components:    slices.Clone(rt.resolved.Components),
+		Statuses:      slices.Clone(rt.resolved.Statuses),
+		DiscoveryOnly: slices.Clone(rt.resolved.DiscoveryOnly),
+	}
+	for i, rec := range rt.resolved.Plugins {
+		rec.Components = slices.Clone(rec.Components)
+		out.Plugins[i] = rec
+	}
+	return out
+}
 
 // MCPServers returns the redacted MCP servers captured for this runtime.
 func (rt *Runtime) MCPServers() []mcp.Server {

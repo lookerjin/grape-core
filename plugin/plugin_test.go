@@ -456,6 +456,153 @@ func TestPreparedUninstallProtectsNewerInstall(t *testing.T) {
 	}
 }
 
+func TestComponentIDAndResolveWithOptions(t *testing.T) {
+	// ParseComponentID and ComponentRef across all 6 component kinds.
+	cases := []struct {
+		plugin string
+		comp   Component
+		want   string
+	}{
+		{"demo", Component{Kind: KindSkill, Name: "review"}, "demo/skill/review"},
+		{"demo", Component{Kind: KindRule, Name: "review"}, "demo/rule/review"},
+		{"demo", Component{Kind: KindCommand, Name: "review"}, "demo/command/review"},
+		{"demo", Component{Kind: KindAgent, Name: "review"}, "demo/agent/review"},
+		{"demo", Component{Kind: KindHook, Name: "demo/hooks"}, "demo/hook/hooks"},
+		{"demo", Component{Kind: KindMCP, Name: "demo/review"}, "demo/mcp/review"},
+	}
+	for _, tc := range cases {
+		id := ComponentRef(tc.plugin, tc.comp)
+		if id.String() != tc.want || !id.Valid() {
+			t.Fatalf("ComponentRef(%s, %+v) = %q valid=%v, want %q", tc.plugin, tc.comp, id.String(), id.Valid(), tc.want)
+		}
+		parsed, err := ParseComponentID(tc.want)
+		if err != nil || parsed != id {
+			t.Fatalf("ParseComponentID(%q) = (%+v, %v), want %+v", tc.want, parsed, err, id)
+		}
+	}
+	for _, bad := range []string{"", "demo", "demo/skill", "demo/bogus/x", "../x/skill/a", "demo/skill/"} {
+		if _, err := ParseComponentID(bad); err == nil {
+			t.Fatalf("expected ParseComponentID(%q) error", bad)
+		}
+	}
+
+	alpha := Record{
+		Name:    "alpha",
+		Enabled: true,
+		Components: []Component{
+			{Kind: KindSkill, Name: "review", Path: "/a/skills/review"},
+			{Kind: KindCommand, Name: "review", Path: "/a/commands/review.md"},
+			{Kind: KindRule, Name: "review", Path: "/a/rules/review.md"},
+			{Kind: KindHook, Name: "alpha/hooks", Path: "/a/hooks/hooks.json"},
+			{Kind: KindMCP, Name: "alpha/api", Path: "/a/.mcp.json"},
+		},
+	}
+	beta := Record{
+		Name:    "beta",
+		Enabled: true,
+		Components: []Component{
+			{Kind: KindSkill, Name: "review", Path: "/b/skills/review"},
+			{Kind: KindRule, Name: "extra", Path: "/b/rules/extra.md"},
+		},
+	}
+	disabledParent := Record{
+		Name:    "off",
+		Enabled: false,
+		Components: []Component{
+			{Kind: KindSkill, Name: "secret", Path: "/off/skills/secret"},
+		},
+	}
+
+	// Cross-plugin conflict fails under "error" when both alpha/skill/review and beta/skill/review are selected.
+	if _, err := ResolveWithOptions([]Record{alpha, beta}, ResolveOptions{Policy: "error"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+
+	// Disabling beta/skill/review resolves the conflict, keeps beta/rule/extra,
+	// distinguishes same-name different-kind in alpha, honors parent disable over
+	// explicit true, and applies Authorize only to selected winners.
+	var authorized []string
+	res, err := ResolveWithOptions([]Record{alpha, beta, disabledParent}, ResolveOptions{
+		Policy: "error",
+		Components: map[string]bool{
+			"beta/skill/review":  false,
+			"alpha/rule/review":  false,
+			"alpha/hook/hooks":   true,
+			"off/skill/secret":   true, // parent is disabled; must stay inactive
+			"alpha/command/review": true,
+		},
+		Authorize: func(c Component) (ComponentReason, error) {
+			authorized = append(authorized, c.ComponentID().String())
+			if c.Kind == KindHook {
+				return ReasonUnauthorizedHook, nil
+			}
+			if c.Kind == KindMCP {
+				return ReasonUnauthorizedMCP, nil
+			}
+			return ReasonActive, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Plugins) != 2 {
+		t.Fatalf("enabled plugins: %+v", res.Plugins)
+	}
+	// Disabled components and disabled parent must never be passed to Authorize.
+	for _, seen := range authorized {
+		if seen == "beta/skill/review" || seen == "alpha/rule/review" || seen == "off/skill/secret" {
+			t.Fatalf("inactive component reached Authorize: %s", seen)
+		}
+	}
+	// Active components: alpha/command/review, beta/rule/extra, alpha/skill/review.
+	var activeIDs []string
+	for _, c := range res.Components {
+		activeIDs = append(activeIDs, c.ComponentID().String())
+	}
+	wantActive := []string{"alpha/command/review", "beta/rule/extra", "alpha/skill/review"}
+	if strings.Join(activeIDs, ",") != strings.Join(wantActive, ",") {
+		t.Fatalf("active components = %v, want %v", activeIDs, wantActive)
+	}
+
+	assertStatus := func(rawID string, wantPluginEnabled, wantSelected, wantEnabled bool, wantReason ComponentReason) {
+		t.Helper()
+		id, err := ParseComponentID(rawID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, ok := res.Status(id)
+		if !ok {
+			t.Fatalf("missing status for %s", rawID)
+		}
+		if st.PluginEnabled != wantPluginEnabled || st.Selected != wantSelected || st.Enabled != wantEnabled || st.Reason != wantReason {
+			t.Fatalf("status %s = %+v, want pluginEnabled=%v selected=%v enabled=%v reason=%q",
+				rawID, st, wantPluginEnabled, wantSelected, wantEnabled, wantReason)
+		}
+	}
+	assertStatus("alpha/skill/review", true, true, true, ReasonActive)
+	assertStatus("alpha/command/review", true, true, true, ReasonActive)
+	assertStatus("alpha/rule/review", true, false, false, ReasonComponentDisabled)
+	assertStatus("alpha/hook/hooks", true, true, false, ReasonUnauthorizedHook)
+	assertStatus("alpha/mcp/api", true, true, false, ReasonUnauthorizedMCP)
+	assertStatus("beta/skill/review", true, false, false, ReasonComponentDisabled)
+	assertStatus("beta/rule/extra", true, true, true, ReasonActive)
+	assertStatus("off/skill/secret", false, false, false, ReasonPluginDisabled)
+
+	// Under "latest" conflict policy, alpha/skill/review is shadowed by beta/skill/review.
+	latest, err := ResolveWithOptions([]Record{alpha, beta}, ResolveOptions{Policy: "latest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idAlphaSkill, _ := ParseComponentID("alpha/skill/review")
+	idBetaSkill, _ := ParseComponentID("beta/skill/review")
+	if st, ok := latest.Status(idAlphaSkill); !ok || st.Enabled || st.Reason != ReasonConflictShadowed {
+		t.Fatalf("alpha skill status = %+v ok=%v", st, ok)
+	}
+	if st, ok := latest.Status(idBetaSkill); !ok || !st.Enabled || st.Reason != ReasonActive {
+		t.Fatalf("beta skill status = %+v ok=%v", st, ok)
+	}
+}
+
 func assertNoStagingLeftovers(t *testing.T, root string) {
 	t.Helper()
 	entries, err := os.ReadDir(root)

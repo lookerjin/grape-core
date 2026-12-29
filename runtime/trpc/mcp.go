@@ -93,6 +93,16 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 	for _, server := range rt.mcpServers {
 		rt.mcpGrants.RecordServer(server)
 	}
+	// Preserve explicit plugin endpoint grants even when a plugin or its MCP
+	// component is disabled so disabling a component cannot drop prior bindings
+	// or allow credential-ref reuse without explicit re-authorization.
+	for _, grantCfg := range rt.cfg.MCP.AllowPluginServers {
+		if b := bindingFromConfig(grantCfg.CredentialBinding); b != nil {
+			if grant, err := mcp.GrantFromBinding(*b); err == nil {
+				rt.mcpGrants.Record(grant)
+			}
+		}
+	}
 	for _, server := range rt.mcpServers {
 		if !server.Enabled {
 			rt.mcpStatus = append(rt.mcpStatus, mcp.Status{
