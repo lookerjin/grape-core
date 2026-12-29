@@ -27,6 +27,9 @@ type runState struct {
 	nativeEventLimit          int
 	nativeTurnStarted         atomic.Bool
 	nativeWriteFailed         atomic.Bool
+	taskID                    string
+	taskCapture               *taskInputCapture
+	inputCaptured             atomic.Bool
 	approvedMCP               map[mcpPermissionCall]bool
 	approvedFiles             map[fileApprovalKey]approvedFileWrite
 	toolOutcomes              map[toolOutcomeKey]toolOutcome

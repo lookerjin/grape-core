@@ -262,19 +262,17 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Session.Path), 0o755); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "mkdir", err)
 	}
-	if opts.TurnCheckpoints || opts.ModelRegistry != nil {
-		f, e := os.OpenFile(cfg.Session.Path, os.O_CREATE|os.O_RDWR, 0600)
-		if e != nil {
-			return nil, e
-		}
-		e = f.Chmod(0600)
-		ce := f.Close()
-		if e != nil {
-			return nil, e
-		}
-		if ce != nil {
-			return nil, ce
-		}
+	f, e := os.OpenFile(cfg.Session.Path, os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return nil, e
+	}
+	e = f.Chmod(0600)
+	ce := f.Close()
+	if e != nil {
+		return nil, e
+	}
+	if ce != nil {
+		return nil, ce
 	}
 	instruction := opts.Instruction
 	if instruction == "" {
@@ -332,7 +330,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	sessOpts := []sqlitesession.ServiceOpt{
 		sqlitesession.WithEnableAsyncPersist(false),
 		sqlitesession.WithGetSessionHook(loadResponsesHistory),
-		sqlitesession.WithAppendEventHook(observeResponsesWrite),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.observeTaskInputWrite),
 	}
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
@@ -342,7 +340,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
 	}
 	rt.sessions = &originSessionService{Service: sessions}
-	if _, err := db.ExecContext(startup, initNativeSessions); err != nil {
+	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
@@ -894,6 +892,8 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	runCtx, cancel := context.WithCancel(ctx)
 	st := newRunState(runID, req.SessionID, req.Mode)
 	st.user = req.UserID
+	st.taskID, _ = ctx.Value(hostedTaskKey{}).(string)
+	st.taskCapture, _ = ctx.Value(hostedTaskCaptureKey{}).(*taskInputCapture)
 	nativeOwner := nativeModelOwner(selected)
 	st.native = nativeOwner != ""
 	st.nativeEventLimit = rt.cfg.Session.EventLimit
@@ -1521,6 +1521,9 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	}
 	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete native session", err)
+	}
+	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_task_inputs WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
+		return agent.Wrap(agent.ErrSession, "delete task inputs", err)
 	}
 	return nil
 }

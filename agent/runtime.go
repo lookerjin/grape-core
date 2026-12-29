@@ -124,6 +124,12 @@ type SessionRelease struct {
 // ErrTaskNotOwned means the task has no active handle on the requested host.
 var ErrTaskNotOwned = errors.New("task is no longer active here or is owned by another process")
 
+// ErrTaskInputUnavailable reports that a task's original input cannot be
+// verified or reconstructed (for example, it was not persisted before failure,
+// its session or event was deleted or rewound, an attachment is invalid, or
+// its owning model connection is no longer in scope).
+var ErrTaskInputUnavailable = errors.New("task input unavailable")
+
 // TaskInterrupted is the error stored when a task was still running at
 // process restart. Compare this value; do not match the text by hand.
 const TaskInterrupted = "interrupted by previous runtime restart"
@@ -131,15 +137,41 @@ const TaskInterrupted = "interrupted by previous runtime restart"
 // Task is a background task whose lifetime is owned by a TaskHost, not by
 // the caller context that requested it.
 type Task struct {
-	AppName   string    `json:"app_name,omitempty"`
-	ID        string    `json:"id"`
-	SessionID string    `json:"session_id"`
-	UserID    string    `json:"user_id"`
-	Status    string    `json:"status"`
-	RunID     string    `json:"run_id,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	AppName      string    `json:"app_name,omitempty"`
+	ID           string    `json:"id"`
+	SessionID    string    `json:"session_id"`
+	UserID       string    `json:"user_id"`
+	Status       string    `json:"status"`
+	RunID        string    `json:"run_id,omitempty"`
+	InputEventID string    `json:"input_event_id,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// TaskInput is the verified original request submitted for a background task.
+// Attachments carry scoped references to the original persisted user event
+// rather than duplicating bytes; callers read attachment bytes or provider file
+// IDs via ReadAttachment. Past tool approvals are never recorded or carried
+// forward.
+type TaskInput struct {
+	AppName         string            `json:"app_name,omitempty"`
+	TaskID          string            `json:"task_id"`
+	RunID           string            `json:"run_id,omitempty"`
+	InputEventID    string            `json:"input_event_id"`
+	UserID          string            `json:"user_id"`
+	SessionID       string            `json:"session_id"`
+	Workspace       string            `json:"workspace,omitempty"`
+	Message         string            `json:"message"`
+	Attachments     []AttachmentInfo  `json:"attachments,omitempty"`
+	Mode            Mode              `json:"mode,omitempty"`
+	AgentID         string            `json:"agent_id,omitempty"`
+	ModelRef        *ModelRef         `json:"model_ref,omitempty"`
+	ModelName       string            `json:"model_name,omitempty"`
+	Reasoning       *ReasoningOptions `json:"reasoning,omitempty"`
+	Output          *OutputSchema     `json:"output,omitempty"`
+	Permission      string            `json:"permission,omitempty"`
+	RequireApproval bool              `json:"require_approval,omitempty"`
 }
 
 // SessionHistoryReader is an optional read-only capability of a Runtime.

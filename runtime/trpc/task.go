@@ -337,9 +337,12 @@ func (h *TaskHost) Start(req agent.RunRequest) (agent.Task, error) {
 		if err := owner.Lock(); err != nil {
 			return err
 		}
+		if err := h.saveInitialTaskInput(ctx, task, req); err != nil {
+			return errors.Join(err, retireTaskOwner(owner))
+		}
 		tasks[task.ID] = taskRecord{Task: task, Owner: task.ID}
 		if err := h.write(tasks); err != nil {
-			return errors.Join(err, retireTaskOwner(owner))
+			return errors.Join(err, h.deleteTaskInput(ctx, task.UserID, task.ID), retireTaskOwner(owner))
 		}
 		return nil
 	})
@@ -433,8 +436,14 @@ func (h *TaskHost) lookup(ctx context.Context, user, id string) (agent.Task, boo
 
 func (h *TaskHost) run(ctx context.Context, task agent.Task, req agent.RunRequest, owner *flock.Flock) {
 	defer h.clearCancel(task.ID)
-	handle, err := h.rt.Start(ctx, req)
+	capture := &taskInputCapture{}
+	runCtx := context.WithValue(ctx, hostedTaskCaptureKey{}, capture)
+	handle, err := h.rt.Start(runCtx, req)
 	if err != nil {
+		if runID, eventID := capture.snapshot(); runID != "" {
+			task.RunID = runID
+			task.InputEventID = eventID
+		}
 		task.Status = "failed"
 		task.Error = err.Error()
 		if ctx.Err() != nil {
@@ -445,6 +454,9 @@ func (h *TaskHost) run(ctx context.Context, task agent.Task, req agent.RunReques
 		return
 	}
 	task.RunID = handle.ID()
+	if _, eventID := capture.snapshot(); eventID != "" {
+		task.InputEventID = eventID
+	}
 	h.persistProgress(task, owner)
 	for range handle.Events() {
 	}
