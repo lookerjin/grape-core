@@ -3,6 +3,7 @@ package trpcruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
+	"github.com/lookerjin/grape-core/mcp"
 	"github.com/lookerjin/grape-core/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -697,4 +699,269 @@ func TestPluginComponentCandidateFailurePreservesLiveRuntime(t *testing.T) {
 		t.Fatalf("live runtime command failed after candidate errors: %v", err)
 	}
 	_ = collect(t, ch)
+}
+
+func TestPluginComponentToggleWithStagedUpgradeAndEndpointBinding(t *testing.T) {
+	const (
+		httpTok   = "joint-http-synthetic-token-1111"
+		sseATok   = "joint-sse-a-synthetic-token-2222"
+		sseBTok   = "joint-sse-b-synthetic-token-3333"
+	)
+	t.Setenv("JOINT_MCP_HTTP_TOK", httpTok)
+	t.Setenv("JOINT_MCP_SSE_ALPHA_TOK", sseATok)
+	t.Setenv("JOINT_MCP_SSE_BETA_TOK", sseBTok)
+
+	httpA := newAuthStreamableServer(t, "http-A", httpTok, "")
+	httpB := newAuthStreamableServer(t, "http-B", httpTok, "")
+	sseAlphaA := newAuthSSEServer(t, "sse-alpha-A", "", "Bearer "+sseATok, "")
+	sseAlphaB := newAuthSSEServer(t, "sse-alpha-B", "", "Bearer "+sseATok, "")
+	sseBetaA := newAuthSSEServer(t, "sse-beta-A", "", "Bearer "+sseBTok, "")
+	sseBetaB := newAuthSSEServer(t, "sse-beta-B", "", "Bearer "+sseBTok, "")
+
+	root := t.TempDir()
+	mgr, err := plugin.NewManager(filepath.Join(root, "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Src := filepath.Join(root, "bundle-v1")
+	writeRichBundle(t, v1Src, "bundle", map[string]string{
+		"rules/keep.md": "KEEP_RULE\n",
+		".mcp.json": fmt.Sprintf(`{
+			"mcpServers": {
+				"alpha": {"url": %q, "headers": {"Authorization": "Bearer ${JOINT_MCP_SSE_ALPHA_TOK}"}},
+				"beta":  {"url": %q, "headers": {"Authorization": "Bearer ${JOINT_MCP_SSE_BETA_TOK}"}}
+			}
+		}`, sseAlphaA.url, sseBetaA.url),
+	})
+	v1Rec, err := mgr.InstallLocal(v1Src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Enable("bundle"); err != nil {
+		t.Fatal(err)
+	}
+
+	makeCfg := func(httpEp, alphaEp, betaEp string, betaEnabled, strict bool) config.Config {
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.Plugins.Enabled = []string{"bundle"}
+		cfg.Plugins.Components = map[string]bool{
+			"bundle/mcp/alpha": true,
+			"bundle/mcp/beta":  betaEnabled,
+		}
+		cfg.MCP.Strict = strict
+		cfg.MCP.Servers = []config.MCPServerConfig{{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           httpEp,
+			CredentialRef: "env:JOINT_MCP_HTTP_TOK",
+			CredentialBinding: &config.MCPCredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      httpEp,
+				Scope:         "exact",
+				CredentialRef: "env:JOINT_MCP_HTTP_TOK",
+			},
+		}}
+		cfg.MCP.PluginEnvAllow = map[string][]string{
+			"bundle/alpha": {"JOINT_MCP_SSE_ALPHA_TOK"},
+			"bundle/beta":  {"JOINT_MCP_SSE_BETA_TOK"},
+		}
+		cfg.MCP.AllowPluginServers = config.PluginGrants{
+			{
+				Name: "bundle/alpha",
+				CredentialBinding: &config.MCPCredentialBinding{
+					Server:     "bundle/alpha",
+					Transport:  "sse",
+					Endpoint:   alphaEp,
+					Scope:      "origin",
+					HeaderRefs: map[string]string{"Authorization": "Bearer ${JOINT_MCP_SSE_ALPHA_TOK}"},
+				},
+			},
+			{
+				Name: "bundle/beta",
+				CredentialBinding: &config.MCPCredentialBinding{
+					Server:     "bundle/beta",
+					Transport:  "sse",
+					Endpoint:   betaEp,
+					Scope:      "origin",
+					HeaderRefs: map[string]string{"Authorization": "Bearer ${JOINT_MCP_SSE_BETA_TOK}"},
+				},
+			},
+		}
+		return cfg
+	}
+
+	// 1. Start with bundle/mcp/beta disabled: streamable HTTP svc + SSE alpha connect to A,
+	// beta never dials sseBetaA, and disabling beta must NOT drop its endpoint grant or
+	// allow credential-ref reuse via SetMCP (nor allow HTTP svc replacement without re-auth).
+	cfgDisabled := makeCfg(httpA.url, sseAlphaA.url, sseBetaA.url, false, true)
+	rt1, err := New(Options{
+		Config:        &cfgDisabled,
+		Model:         whoamiModel("svc"),
+		DataDir:       t.TempDir(),
+		PluginManager: mgr,
+	})
+	if err != nil {
+		t.Fatalf("rt1 New failed: %v", err)
+	}
+	callWhoami(t, rt1, "svc", "http-A")
+	if hits, _, _ := sseBetaA.snapshot(); hits != 0 {
+		t.Fatalf("disabled SSE component dialed sseBetaA (%d hits)", hits)
+	}
+	idBeta, _ := plugin.ParseComponentID("bundle/mcp/beta")
+	if st, ok := rt1.Plugins().Status(idBeta); !ok || st.Enabled || st.Reason != plugin.ReasonComponentDisabled {
+		t.Fatalf("disabled SSE status = (%+v, %v)", st, ok)
+	}
+	// Reusing disabled plugin component's bound SSE credential ref without explicit binding is blocked.
+	if err := rt1.SetMCP(context.Background(), mcp.Server{
+		Name:      "hijack-sse",
+		Transport: "sse",
+		URL:       sseBetaB.url,
+		Headers:   map[string]string{"Authorization": "Bearer ${JOINT_MCP_SSE_BETA_TOK}"},
+		Enabled:   true,
+	}); !errors.Is(err, agent.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied reusing disabled component credential ref, got %v", err)
+	}
+	// Disabling HTTP svc and trying to retarget it to httpB without re-authorization is also blocked.
+	if err := rt1.SetMCP(context.Background(), mcp.Server{
+		Name:          "svc",
+		Transport:     "streamable",
+		URL:           httpB.url,
+		CredentialRef: "env:JOINT_MCP_HTTP_TOK",
+		Enabled:       false,
+	}); !errors.Is(err, agent.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied retargeting disabled HTTP server, got %v", err)
+	}
+	if hits, _, _ := sseBetaB.snapshot(); hits != 0 {
+		t.Fatalf("sseBetaB received %d unauthorized hits", hits)
+	}
+	if hits, _, _ := httpB.snapshot(); hits != 0 {
+		t.Fatalf("httpB received %d unauthorized hits", hits)
+	}
+	if err := rt1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Restart with bundle/mcp/beta re-enabled: both HTTP svc and SSE beta connect to authorized A endpoints.
+	cfgEnabledA := makeCfg(httpA.url, sseAlphaA.url, sseBetaA.url, true, true)
+	rt2, err := New(Options{
+		Config:        &cfgEnabledA,
+		Model:         whoamiModel("beta"),
+		DataDir:       t.TempDir(),
+		PluginManager: mgr,
+	})
+	if err != nil {
+		t.Fatalf("rt2 New failed: %v", err)
+	}
+	defer rt2.Close()
+	callWhoami(t, rt2, "beta", "sse-beta-A")
+
+	// 3. Staged upgrade (#24) retargets .mcp.json to sseAlphaB and sseBetaB while bundle is disabled.
+	if err := mgr.Disable("bundle"); err != nil {
+		t.Fatal(err)
+	}
+	v2Src := filepath.Join(root, "bundle-v2")
+	writeRichBundle(t, v2Src, "bundle", map[string]string{
+		"rules/keep.md": "KEEP_RULE_V2\n",
+		".mcp.json": fmt.Sprintf(`{
+			"mcpServers": {
+				"alpha": {"url": %q, "headers": {"Authorization": "Bearer ${JOINT_MCP_SSE_ALPHA_TOK}"}},
+				"beta":  {"url": %q, "headers": {"Authorization": "Bearer ${JOINT_MCP_SSE_BETA_TOK}"}}
+			}
+		}`, sseAlphaB.url, sseBetaB.url),
+	})
+	staged, err := mgr.PrepareUpdateLocal("bundle", v2Src, plugin.StageOptions{
+		ExpectedFingerprint: v1Rec.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("PrepareUpdateLocal failed: %v", err)
+	}
+	defer staged.Discard()
+	if _, err := staged.Commit(); err != nil {
+		t.Fatalf("staged Commit failed: %v", err)
+	}
+	if rec, err := mgr.Inspect("bundle"); err != nil || rec.Enabled {
+		t.Fatalf("staged upgrade should stay disabled: %+v %v", rec, err)
+	}
+
+	// 4. Candidate runtime enabling v2 with stale A bindings (despite plugins.components=true)
+	// must fail without leaking credentials to sseAlphaB or sseBetaB, keeping rt2 intact.
+	enableBundle := true
+	candChange, err := mgr.PrepareChange("bundle", &enableBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cand, err := New(Options{
+		Config:       &cfgEnabledA,
+		Model:        mockmodel.New("stale-bind", mockmodel.Echo),
+		DataDir:      t.TempDir(),
+		PluginChange: candChange,
+	}); !errors.Is(err, agent.ErrPermissionDenied) {
+		if cand != nil {
+			cand.Close()
+		}
+		t.Fatalf("expected ErrPermissionDenied for retargeted plugin without re-authorization, got %v", err)
+	}
+	if hits, _, _ := sseAlphaB.snapshot(); hits != 0 {
+		t.Fatalf("sseAlphaB received %d unauthorized hits", hits)
+	}
+	if hits, _, _ := sseBetaB.snapshot(); hits != 0 {
+		t.Fatalf("sseBetaB received %d unauthorized hits", hits)
+	}
+	// Live rt2 remains healthy and bundle remains disabled in Manager.
+	callWhoami(t, rt2, "beta", "sse-beta-A")
+	if rec, err := mgr.Inspect("bundle"); err != nil || rec.Enabled {
+		t.Fatalf("failed candidate mutated manager state: %+v %v", rec, err)
+	}
+
+	// Non-strict mode also blocks connections and reflects unauthorized status accurately.
+	cfgNonStrict := makeCfg(httpA.url, sseAlphaA.url, sseBetaA.url, true, false)
+	rtNonStrict, err := New(Options{
+		Config:       &cfgNonStrict,
+		Model:        mockmodel.New("nonstrict", mockmodel.Echo),
+		DataDir:      t.TempDir(),
+		PluginChange: candChange,
+	})
+	if err != nil {
+		t.Fatalf("non-strict New failed: %v", err)
+	}
+	for _, rawID := range []string{"bundle/mcp/alpha", "bundle/mcp/beta"} {
+		id, _ := plugin.ParseComponentID(rawID)
+		if st, ok := rtNonStrict.Plugins().Status(id); !ok || st.Enabled || st.Reason != plugin.ReasonUnauthorizedMCP {
+			t.Fatalf("non-strict status %s = (%+v, %v)", rawID, st, ok)
+		}
+	}
+	if hits, _, _ := sseAlphaB.snapshot(); hits != 0 {
+		t.Fatalf("sseAlphaB leaked in non-strict mode (%d hits)", hits)
+	}
+	if hits, _, _ := sseBetaB.snapshot(); hits != 0 {
+		t.Fatalf("sseBetaB leaked in non-strict mode (%d hits)", hits)
+	}
+	if err := rtNonStrict.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Explicit re-authorization to httpB, sseAlphaB, and sseBetaB succeeds and commits cleanly.
+	cfgReauthB := makeCfg(httpB.url, sseAlphaB.url, sseBetaB.url, true, true)
+	rt3, err := New(Options{
+		Config:       &cfgReauthB,
+		Model:        whoamiModel("alpha"),
+		DataDir:      t.TempDir(),
+		PluginChange: candChange,
+	})
+	if err != nil {
+		t.Fatalf("re-authorized candidate New failed: %v", err)
+	}
+	defer rt3.Close()
+	if _, err := candChange.Commit(); err != nil {
+		t.Fatalf("candChange.Commit failed: %v", err)
+	}
+	callWhoami(t, rt3, "alpha", "sse-alpha-B")
+	if hits, _, _ := httpB.snapshot(); hits == 0 {
+		t.Fatal("re-authorized httpB was not connected")
+	}
+	if hits, _, _ := sseBetaB.snapshot(); hits == 0 {
+		t.Fatal("re-authorized sseBetaB was not connected")
+	}
 }

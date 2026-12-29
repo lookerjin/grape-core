@@ -234,6 +234,7 @@ func (m *countingModel) generateResponses(ctx context.Context, request *model.Re
 		return nil, errors.New("Responses request or native history is invalid")
 	}
 	out := make(chan *model.Response)
+	meta := modelCallFrom(ctx)
 	go func() {
 		defer close(out)
 		defer cancel()
@@ -242,6 +243,9 @@ func (m *countingModel) generateResponses(ctx context.Context, request *model.Re
 				continue
 			}
 			clean := m.safeResponsesResult(ctx, request, response)
+			if clean.Error == nil {
+				meta.observeRaw(clean)
+			}
 			select {
 			case out <- clean:
 			case <-ctx.Done():

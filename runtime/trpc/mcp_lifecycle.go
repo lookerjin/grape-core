@@ -72,7 +72,11 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 	if restart {
 		next = prior
 	}
-	var live *hostMCPSet
+	var (
+		live      *hostMCPSet
+		nextGrant mcp.EndpointGrant
+		hasGrant  bool
+	)
 	status := mcp.Status{Name: name, State: "disabled"}
 	if next != nil {
 		if _, err := mcp.Merge([]mcp.Server{*next}); err != nil {
@@ -80,8 +84,23 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 		}
 		next.Args = slices.Clone(next.Args)
 		next.Headers = maps.Clone(next.Headers)
+		next.CredentialBinding = next.CredentialBinding.Clone()
 		status.Transport = transportOf(*next)
 		status.Isolation = isolationOf(*next)
+		// Enforce endpoint grant authorization regardless of next.Enabled so
+		// disabling/modifying/dropping bindings or removing/re-adding cannot
+		// implicitly authorize a new endpoint for prior credentials.
+		if err := rt.mcpGrants.Check(*next); err != nil {
+			se := credentialStartupError(name, status.Transport, err, rt.secretSnapshot())
+			return agent.Wrap(agent.ErrPermissionDenied, "mcp "+name, se)
+		}
+		if grant, ok, err := mcp.GrantFromServer(*next); err != nil {
+			se := credentialStartupError(name, status.Transport, err, rt.secretSnapshot())
+			return agent.Wrap(agent.ErrPermissionDenied, "mcp "+name, se)
+		} else if ok {
+			nextGrant = grant
+			hasGrant = true
+		}
 		if next.Enabled {
 			switch status.Transport {
 			case "stdio", "sse", "streamable":
@@ -93,7 +112,7 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 			}
 			set, e := rt.dialMCP(ctx, *next)
 			if e != nil {
-				return errors.New(redactDetail(e.Error(), rt.secretSnapshot()))
+				return e
 			}
 			live, status.Tools = newLiveMCP(ctx, set, rt, mcpKind(*next))
 			status.State = "connected"
@@ -121,6 +140,9 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 	if next != nil {
 		rt.mcpServers = append(rt.mcpServers, *next)
 		rt.mcpStatus = append(rt.mcpStatus, status)
+		if hasGrant {
+			rt.mcpGrants.Record(nextGrant)
+		}
 		if live != nil {
 			rt.mcpSets = append(rt.mcpSets, live)
 		}

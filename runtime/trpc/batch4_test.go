@@ -668,11 +668,29 @@ func TestTaskStorageErrorLeavesDurableRecordsReadable(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("task never reached the model")
 	}
-	backup := host.index + ".fixture"
-	if err := os.Rename(host.index, backup); err != nil {
-		t.Fatal(err)
+	var persistedRunID string
+	runDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(runDeadline) {
+		got, found, err := host.LookupForUser("alice", task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found && got.RunID != "" {
+			persistedRunID = got.RunID
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if err := os.Mkdir(host.index, 0o700); err != nil {
+	if persistedRunID == "" {
+		t.Fatal("task RunID was never persisted")
+	}
+	backup := host.index + ".fixture"
+	if err := host.indexTransaction(t.Context(), func() error {
+		if err := os.Rename(host.index, backup); err != nil {
+			return err
+		}
+		return os.Mkdir(host.index, 0o700)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := host.CancelForUser("bob", task.ID); !errors.Is(err, agent.ErrTaskNotOwned) {
@@ -688,14 +706,16 @@ func TestTaskStorageErrorLeavesDurableRecordsReadable(t *testing.T) {
 	if host.HasActive() || host.Err() == nil {
 		t.Fatal("terminal persistence failure was not reported")
 	}
-	if err := os.Remove(host.index); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(backup, host.index); err != nil {
+	if err := host.indexTransaction(t.Context(), func() error {
+		if err := os.Remove(host.index); err != nil {
+			return err
+		}
+		return os.Rename(backup, host.index)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	got, found, err := host.LookupForUser("alice", task.ID)
-	if err != nil || !found || got.Status != "failed" || got.Error != agent.TaskInterrupted {
+	if err != nil || !found || got.Status != "failed" || got.Error != agent.TaskInterrupted || got.RunID != persistedRunID {
 		t.Fatalf("durable task could not be recovered after repairing storage: %+v %t %v", got, found, err)
 	}
 	if err := rt.Close(); err == nil {

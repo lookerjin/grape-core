@@ -123,18 +123,31 @@ type PluginsConfig struct {
 	Conflict          string              `yaml:"conflict"`
 }
 
+// MCPCredentialBinding records user authorization binding one server's
+// credential reference(s) to an explicit transport and endpoint scope.
+// It stores only references and endpoint metadata, never secret material.
+type MCPCredentialBinding struct {
+	Server        string            `yaml:"server" json:"server"`
+	Transport     string            `yaml:"transport" json:"transport"`
+	Endpoint      string            `yaml:"endpoint" json:"endpoint"`
+	Scope         string            `yaml:"scope,omitempty" json:"scope,omitempty"`
+	CredentialRef string            `yaml:"credential_ref,omitempty" json:"credential_ref,omitempty"`
+	HeaderRefs    map[string]string `yaml:"header_refs,omitempty" json:"header_refs,omitempty"`
+}
+
 // MCPServerConfig is one MCP server. Header values and credentials are
 // references such as "env:NAME", not secret material.
 type MCPServerConfig struct {
-	Name          string            `yaml:"name"`
-	Transport     string            `yaml:"transport"`
-	Command       string            `yaml:"command"`
-	Args          []string          `yaml:"args"`
-	URL           string            `yaml:"url"`
-	Headers       map[string]string `yaml:"headers"`
-	CredentialRef string            `yaml:"credential_ref"`
-	Enabled       *bool             `yaml:"enabled"`
-	Timeout       string            `yaml:"timeout"`
+	Name              string                `yaml:"name"`
+	Transport         string                `yaml:"transport"`
+	Command           string                `yaml:"command"`
+	Args              []string              `yaml:"args"`
+	URL               string                `yaml:"url"`
+	Headers           map[string]string     `yaml:"headers"`
+	CredentialRef     string                `yaml:"credential_ref"`
+	CredentialBinding *MCPCredentialBinding `yaml:"credential_binding,omitempty"`
+	Enabled           *bool                 `yaml:"enabled"`
+	Timeout           string                `yaml:"timeout"`
 	// Trust must be "host" before a stdio server is launched. Stdio MCP
 	// runs on the host with isolation none; it is not the managed sandbox.
 	Trust string `yaml:"trust"`
@@ -210,6 +223,9 @@ type ContextConfig struct {
 	Compaction bool `yaml:"compaction"`
 	// OversizedToolResultTokens applies head/tail truncation even to the current result.
 	OversizedToolResultTokens int `yaml:"oversized_tool_result_tokens"`
+	// Summary configures explicit on-demand session summarization. Off by default.
+	// It never triggers automatic background summarization or rewrites stored events.
+	Summary SessionSummaryConfig `yaml:"summary"`
 
 	// MaxLLMCalls is the per-agent model-call limit passed to tRPC.
 	// Nil uses 128. The framework resets this counter on each invocation.
@@ -240,6 +256,23 @@ type ContextConfig struct {
 	// consumer's last take before the pump keeps only the terminal event.
 	// Zero uses 5m. A reader who keeps taking events is left alone.
 	EventIdleTimeout string `yaml:"event_idle_timeout"`
+}
+
+// SessionSummaryConfig configures explicit on-demand session summarization.
+// When Enabled is true, the runtime wires tRPC's session summarizer for explicit
+// summarization calls and enables WithAddSessionSummary on Core-built agents.
+// Note: in trpc-agent-go v1.13.0, WithAddSessionSummary disables MaxHistoryMessages.
+type SessionSummaryConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// KeepRecentTurns is the number of most recent completed turns left unsummarized
+	// so recent context stays verbatim. Nil defaults to 1. Zero summarizes all completed turns.
+	KeepRecentTurns *int `yaml:"keep_recent_turns"`
+	// MaxWords guides summary length via the {max_summary_words} prompt placeholder when positive.
+	MaxWords int `yaml:"max_words"`
+	// Prompt overrides the default user summary template. Must include {conversation_text}.
+	Prompt string `yaml:"prompt"`
+	// SystemPrompt sets an optional instruction-only system prompt for summarization.
+	SystemPrompt string `yaml:"system_prompt"`
 }
 
 // ApprovalConfig requires an approval for mutating tools when true.
@@ -329,6 +362,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Context.TotalMaxToolIterations == nil {
 		c.Context.TotalMaxToolIterations = Int(64)
+	}
+	if c.Context.Summary.KeepRecentTurns == nil {
+		c.Context.Summary.KeepRecentTurns = Int(1)
 	}
 	if c.Context.ToolDrainTimeout == "" {
 		c.Context.ToolDrainTimeout = "30s"

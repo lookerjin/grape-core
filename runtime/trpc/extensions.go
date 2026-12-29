@@ -92,9 +92,13 @@ func (rt *Runtime) collectExtensions(listPlugins func() ([]plugin.Record, error)
 						if grant.Trust == "host" {
 							server.Trust = "host"
 						}
+						server.CredentialBinding = bindingFromConfig(grant.CredentialBinding)
 						mcpServers = append(mcpServers, server)
 						if isStdio(server) && server.Trust != "host" {
 							return plugin.ReasonUntrustedMCPHost, nil
+						}
+						if _, err := mcp.AuthorizeEndpoint(server); err != nil {
+							return plugin.ReasonUnauthorizedMCP, nil
 						}
 						return plugin.ReasonActive, nil
 					}
@@ -261,6 +265,7 @@ func (rt *Runtime) MCPServers() []mcp.Server {
 	copy(out, rt.mcpServers)
 	for i := range out {
 		out[i].Args = slices.Clone(out[i].Args)
+		out[i].CredentialBinding = out[i].CredentialBinding.Clone()
 		if len(out[i].Headers) == 0 {
 			continue
 		}
