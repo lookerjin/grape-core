@@ -69,16 +69,28 @@ type TextPayload struct {
 	Partial bool   `json:"partial,omitempty"`
 }
 
+// Tool result status values distinguish structured tool outcomes when known.
+// An empty value means the tool did not report a structured outcome.
+const (
+	ToolStatusOK             = "ok"
+	ToolStatusResultError    = "result_error"
+	ToolStatusTransportError = "transport_error"
+)
+
 // ToolPayload describes a tool call or its result.
 //
 // Result and Arguments may be truncated. Truncated is set when the runtime
 // dropped bytes to keep the stream small.
+// Status and IsError are populated when a tool reports a structured outcome
+// (for example MCP tools). They remain empty and nil for stateless tools.
 type ToolPayload struct {
 	Name      string          `json:"name"`
 	CallID    string          `json:"call_id,omitempty"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	Result    json.RawMessage `json:"result,omitempty"`
 	Error     string          `json:"error,omitempty"`
+	Status    string          `json:"status,omitempty"`
+	IsError   *bool           `json:"is_error,omitempty"`
 	Truncated bool            `json:"truncated,omitempty"`
 }
 

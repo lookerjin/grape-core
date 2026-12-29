@@ -28,6 +28,7 @@ type runState struct {
 	nativeWriteFailed         atomic.Bool
 	approvedMCP               map[mcpPermissionCall]bool
 	approvedFiles             map[fileApprovalKey]approvedFileWrite
+	toolOutcomes              map[toolOutcomeKey]toolOutcome
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string
