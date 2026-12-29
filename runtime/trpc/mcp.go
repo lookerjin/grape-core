@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,6 +28,23 @@ import (
 	mcpclient "trpc.group/trpc-go/trpc-mcp-go"
 )
 
+func bindingFromConfig(b *config.MCPCredentialBinding) *mcp.CredentialBinding {
+	if b == nil {
+		return nil
+	}
+	out := &mcp.CredentialBinding{
+		Server:        b.Server,
+		Transport:     b.Transport,
+		Endpoint:      b.Endpoint,
+		Scope:         b.Scope,
+		CredentialRef: b.CredentialRef,
+	}
+	if b.HeaderRefs != nil {
+		out.HeaderRefs = maps.Clone(b.HeaderRefs)
+	}
+	return out
+}
+
 func serversFromConfig(cfg config.Config) ([]mcp.Server, error) {
 	var out []mcp.Server
 	for _, item := range cfg.MCP.Servers {
@@ -39,18 +57,19 @@ func serversFromConfig(cfg config.Config) ([]mcp.Server, error) {
 			return nil, err
 		}
 		out = append(out, mcp.Server{
-			Name:          item.Name,
-			Transport:     item.Transport,
-			Command:       item.Command,
-			Args:          append([]string(nil), item.Args...),
-			URL:           item.URL,
-			Headers:       item.Headers,
-			CredentialRef: item.CredentialRef,
-			Enabled:       enabled,
-			Timeout:       timeout,
-			Source:        "config",
-			Trust:         item.Trust,
-			Level:         item.Level,
+			Name:              item.Name,
+			Transport:         item.Transport,
+			Command:           item.Command,
+			Args:              append([]string(nil), item.Args...),
+			URL:               item.URL,
+			Headers:           item.Headers,
+			CredentialRef:     item.CredentialRef,
+			CredentialBinding: bindingFromConfig(item.CredentialBinding),
+			Enabled:           enabled,
+			Timeout:           timeout,
+			Source:            "config",
+			Trust:             item.Trust,
+			Level:             item.Level,
 		})
 	}
 	return out, nil
@@ -70,6 +89,9 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	for _, server := range rt.mcpServers {
+		rt.mcpGrants.RecordServer(server)
 	}
 	for _, server := range rt.mcpServers {
 		if !server.Enabled {
@@ -111,6 +133,9 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 				Isolation:  isolationOf(server),
 			})
 			if ctx.Err() != nil || rt.cfg.MCP.Strict {
+				if errors.Is(err, agent.ErrPermissionDenied) {
+					return agent.Wrap(agent.ErrPermissionDenied, "mcp "+server.Name, se)
+				}
 				return se
 			}
 			continue
@@ -187,6 +212,12 @@ func (rt *Runtime) headerPolicy(server mcp.Server) mcp.HeaderPolicy {
 
 func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet, error) {
 	transport := transportOf(server)
+	// Validate server identity, transport, endpoint equivalence/scope, and
+	// credential reference bindings before resolving any secret material.
+	guardScope, err := mcp.AuthorizeEndpoint(server)
+	if err != nil {
+		return nil, agent.Wrap(agent.ErrPermissionDenied, "mcp "+server.Name, credentialStartupError(server.Name, transport, err, rt.secretSnapshot()))
+	}
 	policy := rt.headerPolicy(server)
 	headers, secrets, err := mcp.ResolveHeaders(server.Headers, policy)
 	if err != nil {
@@ -235,7 +266,14 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 	options := []trpcmcp.ToolSetOption{trpcmcp.WithName(server.Name)}
 	var probe *mcpHTTPProbe
 	if !isStdio(server) {
-		probe = newMCPHTTPProbe()
+		var baseHandler mcpclient.HTTPReqHandler = mcpclient.NewDefaultHTTPReqHandler()
+		if guardScope != nil {
+			// Layer the endpoint/redirect guard underneath the startup probe on
+			// one HTTPReqHandler chain so guard protection stays active after
+			// startup finishes while probe observes every startup attempt.
+			baseHandler = newEndpointGuardHandler(baseHandler, *guardScope)
+		}
+		probe = newMCPHTTPProbe(baseHandler)
 		mcpOpts := []mcpclient.ClientOption{
 			mcpclient.WithHTTPReqHandler(probe),
 			mcpclient.WithClientLogger(discardMCPLogger{}),
@@ -256,9 +294,55 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 	}
 	if initErr != nil {
 		_ = set.Close()
-		return nil, classifyMCPInitError(server.Name, transport, ctx, initCtx, initErr, probe)
+		se := classifyMCPInitError(server.Name, transport, ctx, initCtx, initErr, probe)
+		if se.Reason == mcp.ReasonCredentialDenied {
+			return nil, agent.Wrap(agent.ErrPermissionDenied, "mcp "+server.Name, se)
+		}
+		return nil, se
 	}
 	return set, nil
+}
+
+// endpointGuardHandler enforces the authorized endpoint scope on every outbound
+// HTTP request (covering streamable requests, SSE GET, and SSE post-init POST
+// endpoints) and on every HTTP redirect before credentials can be transmitted.
+type endpointGuardHandler struct {
+	base  mcpclient.HTTPReqHandler
+	scope mcp.EndpointScope
+}
+
+func newEndpointGuardHandler(base mcpclient.HTTPReqHandler, scope mcp.EndpointScope) *endpointGuardHandler {
+	if base == nil {
+		base = mcpclient.NewDefaultHTTPReqHandler()
+	}
+	return &endpointGuardHandler{base: base, scope: scope}
+}
+
+func (h *endpointGuardHandler) Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, mcp.ErrEndpointNotAllowed
+	}
+	if err := h.scope.AllowURL(req.URL); err != nil {
+		return nil, err
+	}
+	guardedClient := &http.Client{}
+	if client != nil {
+		*guardedClient = *client
+	}
+	priorCheck := guardedClient.CheckRedirect
+	guardedClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if err := h.scope.AllowURL(nextReq.URL); err != nil {
+			return err
+		}
+		if priorCheck != nil {
+			return priorCheck(nextReq, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return h.base.Handle(ctx, guardedClient, req)
 }
 
 func credentialStartupError(server, transport string, err error, secrets []string) *mcp.StartupError {
@@ -266,7 +350,7 @@ func credentialStartupError(server, transport string, err error, secrets []strin
 	switch {
 	case errors.Is(err, mcp.ErrCredentialMissing):
 		reason = mcp.ReasonCredentialMissing
-	case errors.Is(err, mcp.ErrCredentialDenied):
+	case errors.Is(err, mcp.ErrCredentialDenied), errors.Is(err, mcp.ErrCredentialBinding), errors.Is(err, mcp.ErrEndpointNotAllowed):
 		reason = mcp.ReasonCredentialDenied
 	case errors.Is(err, mcp.ErrCredentialConflict):
 		reason = mcp.ReasonCredentialConflict
@@ -293,9 +377,12 @@ type mcpHTTPProbe struct {
 	err        error
 }
 
-func newMCPHTTPProbe() *mcpHTTPProbe {
+func newMCPHTTPProbe(base mcpclient.HTTPReqHandler) *mcpHTTPProbe {
+	if base == nil {
+		base = mcpclient.NewDefaultHTTPReqHandler()
+	}
 	return &mcpHTTPProbe{
-		base:   mcpclient.NewDefaultHTTPReqHandler(),
+		base:   base,
 		active: true,
 	}
 }
@@ -402,6 +489,9 @@ func classifyMCPInitReason(callerCtx, initCtx context.Context, initErr error, ht
 	if (errors.As(initErr, &netErr) && netErr.Timeout()) || (errors.As(probeErr, &netErr) && netErr.Timeout()) {
 		return mcp.ReasonTimeout, 0
 	}
+	if errors.Is(initErr, mcp.ErrEndpointNotAllowed) || errors.Is(probeErr, mcp.ErrEndpointNotAllowed) {
+		return mcp.ReasonCredentialDenied, 0
+	}
 	if httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden {
 		return mcp.ReasonAuthFailed, httpStatus
 	}
@@ -474,6 +564,9 @@ func auditedMCPDetail(stage mcp.Stage, reason mcp.Reason, httpStatus int) string
 	case mcp.ReasonCredentialMissing:
 		return "credential reference missing"
 	case mcp.ReasonCredentialDenied:
+		if stage != mcp.StageCredentials {
+			return "endpoint outside authorized scope"
+		}
 		return "credential reference denied"
 	default:
 		if stage == mcp.StageListTools {
