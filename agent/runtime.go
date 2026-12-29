@@ -317,6 +317,37 @@ type SideAnswer struct {
 	Usage      *Usage
 }
 
+// FileChangeStatus values report the persisted execution outcome of one
+// managed file write recorded in a Run.
+const (
+	FileChangeStatusApplied  = "applied"
+	FileChangeStatusFailed   = "failed"
+	FileChangeStatusPending  = "pending"
+	FileChangeStatusRestored = "restored"
+)
+
+// RunFileChange describes one recorded managed file write (save_file or
+// replace_content) within a Run, in execution order. Legacy records written
+// before after-image capture have HasAfter false and an empty Source.
+type RunFileChange struct {
+	Sequence     int64  `json:"sequence"`
+	RunID        string `json:"run_id"`
+	Root         string `json:"root"`
+	Path         string `json:"path"`
+	Source       string `json:"source,omitempty"`
+	BeforeDigest string `json:"before_digest"`
+	AfterDigest  string `json:"after_digest"`
+	Status       string `json:"status"`
+	HasAfter     bool   `json:"has_after"`
+}
+
+// RunFileChanges is the read-only list of managed file writes recorded for one Run.
+type RunFileChanges struct {
+	RunID         string          `json:"run_id"`
+	TrackingScope []string        `json:"tracking_scope"`
+	Changes       []RunFileChange `json:"changes,omitempty"`
+}
+
 // FileRestorePlan is bound to the session, checkpoint, change history and observed file versions.
 type FileRestorePlan struct {
 	Digest string

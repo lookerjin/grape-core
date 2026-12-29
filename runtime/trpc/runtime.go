@@ -372,6 +372,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 		if _, err := db.ExecContext(startup, initTurns+";"+initRecovery); err != nil {
 			return nil, err
 		}
+		if err := ensureFileChangeColumns(startup, db); err != nil {
+			return nil, err
+		}
 		rt.turnDB = db
 	}
 	rt.profileUnsafe = opts.FixedAgent != nil || len(opts.TrustedAgents) > 0 || opaqueTools(opts.Subagents, opts.ToolSpecs) || !cfg.KnowledgeOnly()
