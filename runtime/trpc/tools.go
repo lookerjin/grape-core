@@ -33,6 +33,7 @@ type runState struct {
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string
+	maxField                  int
 	children                  map[string]*childCall
 	respMeta                  map[*model.Response][]*modelCallMeta
 	projection                agent.ContextStatus
@@ -620,9 +621,15 @@ func (rt *Runtime) decide(ctx context.Context, meta approvalMeta) error {
 		req.SessionID = st.session
 	}
 	req.InvocationID, req.AgentID = invocationMeta(ctx)
+	if st != nil && req.InvocationID != "" {
+		st.noteChildApprovalRequested(req.InvocationID, req.ID, meta.kind, meta.detail, meta.path)
+	}
 	decision, err := rt.decider.Decide(ctx, req)
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
+	}
+	if st != nil && req.InvocationID != "" {
+		st.noteChildApprovalResolved(req.InvocationID, req.ID, meta.kind, meta.detail, meta.path, err == nil && decision.Allow)
 	}
 	if err != nil {
 		rt.recordDecision(ctx, meta, false, err.Error(), req.ID)
