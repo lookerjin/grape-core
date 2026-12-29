@@ -30,7 +30,8 @@ func (rt *Runtime) toolPermission(ctx context.Context, req *tool.PermissionReque
 		}
 	}
 	item := req.Tool
-	if t, ok := adapted(item); ok && t.trusted {
+	t, isAdapted := adapted(item)
+	if isAdapted && t.trusted {
 		return tool.AllowPermission(), nil
 	}
 	name := req.ToolName
@@ -38,12 +39,18 @@ func (rt *Runtime) toolPermission(ctx context.Context, req *tool.PermissionReque
 		name = item.Declaration().Name
 	}
 	if _, ok := item.(tool.CallableTool); !ok {
-		rt.recordDecision(ctx, "side_effect", name, "", false, "tool is not callable", "")
+		rt.recordDecision(ctx, approvalMeta{kind: "side_effect", detail: name, toolName: name, toolCallID: req.ToolCallID}, false, "tool is not callable", "")
 		return tool.DenyPermission("tool is not callable"), nil
 	}
 	kind := rt.toolKind(ctx, item, name)
 	detail, path := approvalTarget(name, req.Arguments)
-	if err := rt.authorize(ctx, kind, detail, path); err != nil {
+	if isAdapted && t.managedFile != "" {
+		if err := rt.authorizeManagedFile(ctx, req, t, kind, detail, path); err != nil {
+			return tool.DenyPermission(err.Error()), nil
+		}
+		return tool.AllowPermission(), nil
+	}
+	if err := rt.authorize(ctx, approvalMeta{kind: kind, detail: detail, path: path, toolName: name, toolCallID: req.ToolCallID}); err != nil {
 		return tool.DenyPermission(err.Error()), nil
 	}
 	return tool.AllowPermission(), nil

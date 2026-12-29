@@ -120,6 +120,9 @@ func (p *hookPlugin) onEvent(ctx context.Context, inv *trpcagent.Invocation, evt
 	if evt != nil && evt.Response != nil && evt.IsPartial {
 		return evt, nil
 	}
+	if st := stateFrom(ctx); st != nil {
+		st.attachToolOutcomes(evt)
+	}
 	kind := ""
 	if evt != nil {
 		kind = string(evt.Object)

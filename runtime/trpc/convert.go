@@ -265,8 +265,9 @@ func (c *converter) toolStarts(evt *event.Event) []agent.Event {
 
 func (c *converter) toolEnds(evt *event.Event) []agent.Event {
 	if len(evt.Choices) == 0 {
-		return []agent.Event{c.toolEndOne(evt, "", "", "")}
+		return []agent.Event{c.toolEndOne(evt, "", "", "", toolOutcome{})}
 	}
+	outcomes := toolOutcomesFromEvent(evt)
 	var out []agent.Event
 	seen := map[string]struct{}{}
 	for _, choice := range evt.Choices {
@@ -289,12 +290,16 @@ func (c *converter) toolEnds(evt *event.Event) []agent.Event {
 			}
 			seen[key] = struct{}{}
 		}
-		out = append(out, c.toolEndOne(evt, name, id, content))
+		var outcome toolOutcome
+		if id != "" {
+			outcome = outcomes[id]
+		}
+		out = append(out, c.toolEndOne(evt, name, id, content, outcome))
 	}
 	return out
 }
 
-func (c *converter) toolEndOne(evt *event.Event, name, id, content string) agent.Event {
+func (c *converter) toolEndOne(evt *event.Event, name, id, content string, outcome toolOutcome) agent.Event {
 	if id != "" {
 		delete(c.openTool, id)
 	}
@@ -306,6 +311,9 @@ func (c *converter) toolEndOne(evt *event.Event, name, id, content string) agent
 		}
 		c.failedToolID, c.toolError = "", ""
 	}
+	if errField == "" && outcome.Error != "" {
+		errField = c.clean(outcome.Error)
+	}
 	cleaned, truncated := c.clip(content)
 	result := json.RawMessage(strconvQuote(cleaned))
 	ev := c.base(evt, agent.EventToolEnd, agent.MustPayload(agent.ToolPayload{
@@ -313,6 +321,8 @@ func (c *converter) toolEndOne(evt *event.Event, name, id, content string) agent
 		CallID:    id,
 		Result:    result,
 		Error:     errField,
+		Status:    outcome.Status,
+		IsError:   cloneBoolPtr(outcome.IsError),
 		Truncated: truncated,
 	}))
 	ev.ToolCallID = id
@@ -331,7 +341,7 @@ func (c *converter) closeOpenTools(evt *event.Event, status string) []agent.Even
 	var out []agent.Event
 	for _, id := range ids {
 		name := c.openTool[id]
-		ev := c.toolEndOne(evt, name, id, "")
+		ev := c.toolEndOne(evt, name, id, "", toolOutcome{})
 		if status != "" {
 			ev = withToolStatus(ev, status)
 		}

@@ -328,7 +328,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
 	}
-	rt.sessions = &originSessionService{sessions}
+	rt.sessions = &originSessionService{Service: sessions}
 	if _, err := db.ExecContext(startup, initNativeSessions); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}

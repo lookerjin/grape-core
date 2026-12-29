@@ -27,6 +27,8 @@ type runState struct {
 	nativeTurnStarted         atomic.Bool
 	nativeWriteFailed         atomic.Bool
 	approvedMCP               map[mcpPermissionCall]bool
+	approvedFiles             map[fileApprovalKey]approvedFileWrite
+	toolOutcomes              map[toolOutcomeKey]toolOutcome
 	attachmentMismatch        atomic.Bool
 	connectionID              string
 	secrets                   []string
@@ -334,7 +336,7 @@ func (rt *Runtime) fileTools(fallback string, allowWrite bool) []tool.Tool {
 		return tools
 	}
 	tools = append(tools,
-		kindTool(function.NewFunctionTool(func(ctx context.Context, in saveIn) (map[string]any, error) {
+		managedFileTool(function.NewFunctionTool(func(ctx context.Context, in saveIn) (map[string]any, error) {
 			dir, closeDir, err := rt.fileRoot(ctx, fallback, in.Root)
 			if err != nil {
 				return nil, err
@@ -344,8 +346,8 @@ func (rt *Runtime) fileTools(fallback string, allowWrite bool) []tool.Tool {
 				return nil, err
 			}
 			return map[string]any{"file_name": in.FileName, "message": "saved"}, nil
-		}, function.WithName("save_file"), function.WithDescription("Write a UTF-8 file inside the workspace. Symlinks that leave the workspace are rejected.")), "write"),
-		kindTool(function.NewFunctionTool(func(ctx context.Context, in replaceIn) (map[string]any, error) {
+		}, function.WithName("save_file"), function.WithDescription("Write a UTF-8 file inside the workspace. Symlinks that leave the workspace are rejected.")), "save_file", fallback),
+		managedFileTool(function.NewFunctionTool(func(ctx context.Context, in replaceIn) (map[string]any, error) {
 			dir, closeDir, err := rt.fileRoot(ctx, fallback, in.Root)
 			if err != nil {
 				return nil, err
@@ -355,7 +357,7 @@ func (rt *Runtime) fileTools(fallback string, allowWrite bool) []tool.Tool {
 				return nil, err
 			}
 			return map[string]any{"file_name": in.FileName, "message": "replaced"}, nil
-		}, function.WithName("replace_content"), function.WithDescription("Replace text in a UTF-8 workspace file without following escaping symlinks.")), "write"),
+		}, function.WithName("replace_content"), function.WithDescription("Replace text in a UTF-8 workspace file without following escaping symlinks.")), "replace_content", fallback),
 	)
 	return tools
 }
@@ -433,9 +435,11 @@ type ToolSpec struct {
 // Static tools carry their permission classification and drain accounting on
 // the same adapter. Only the streaming variant implements StreamableTool.
 type trackingTool struct {
-	inner   tool.Tool
-	kind    string
-	trusted bool
+	inner       tool.Tool
+	kind        string
+	trusted     bool
+	managedFile string
+	workspace   string
 }
 
 func adapted(item tool.Tool) (trackingTool, bool) {
@@ -465,6 +469,13 @@ func kindTool(item tool.Tool, kind string) tool.Tool {
 		kind = "read"
 	}
 	return bindTool(item, kind, false)
+}
+
+func managedFileTool(item tool.Tool, op, workspace string) tool.Tool {
+	if item == nil {
+		return nil
+	}
+	return trackingTool{inner: item, kind: "write", managedFile: op, workspace: workspace}
 }
 
 func wrapTrusted(item tool.Tool) tool.Tool { return bindTool(item, "", true) }
@@ -565,30 +576,42 @@ func streamInner(item tool.Tool) bool {
 
 func mutatingKind(kind string) bool { return kind != "read" }
 
-func (rt *Runtime) authorize(ctx context.Context, kind, detail, path string) error {
-	if effectivePermission(ctx, rt.cfg.Workspace.Permission) == agent.PermissionReadOnly && mutatingKind(kind) {
-		rt.recordDecision(ctx, kind, detail, path, false, "read_only", "")
-		return agent.Wrap(agent.ErrPermissionDenied, kind, fmt.Errorf("read_only workspace"))
+type approvalMeta struct {
+	kind       string
+	detail     string
+	path       string
+	toolName   string
+	toolCallID string
+	fileChange *agent.FileChangePreview
+}
+
+func (rt *Runtime) authorize(ctx context.Context, meta approvalMeta) error {
+	if effectivePermission(ctx, rt.cfg.Workspace.Permission) == agent.PermissionReadOnly && mutatingKind(meta.kind) {
+		rt.recordDecision(ctx, meta, false, "read_only", "")
+		return agent.Wrap(agent.ErrPermissionDenied, meta.kind, fmt.Errorf("read_only workspace"))
 	}
-	if mutatingKind(kind) && rt.needsApproval(ctx) {
-		if err := rt.decide(ctx, kind, detail, path); err != nil {
+	if mutatingKind(meta.kind) && rt.needsApproval(ctx) {
+		if err := rt.decide(ctx, meta); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (rt *Runtime) decide(ctx context.Context, kind, detail, path string) error {
+func (rt *Runtime) decide(ctx context.Context, meta approvalMeta) error {
 	if rt.decider == nil {
-		rt.recordDecision(ctx, kind, detail, path, false, "no decider", "")
-		return agent.Wrap(agent.ErrPermissionDenied, kind, fmt.Errorf("approval required"))
+		rt.recordDecision(ctx, meta, false, "no decider", "")
+		return agent.Wrap(agent.ErrPermissionDenied, meta.kind, fmt.Errorf("approval required"))
 	}
 	st := stateFrom(ctx)
 	req := agent.ApprovalRequest{
-		ID:     uuid.NewString(),
-		Kind:   kind,
-		Detail: detail,
-		Path:   path,
+		ID:         uuid.NewString(),
+		Kind:       meta.kind,
+		Detail:     meta.detail,
+		Path:       meta.path,
+		ToolName:   meta.toolName,
+		ToolCallID: meta.toolCallID,
+		FileChange: meta.fileChange,
 	}
 	if st != nil {
 		req.RunID = st.runID
@@ -596,19 +619,22 @@ func (rt *Runtime) decide(ctx context.Context, kind, detail, path string) error 
 	}
 	req.InvocationID, req.AgentID = invocationMeta(ctx)
 	decision, err := rt.decider.Decide(ctx, req)
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		rt.recordDecision(ctx, kind, detail, path, false, err.Error(), req.ID)
-		return agent.Wrap(agent.ErrPermissionDenied, kind, err)
+		rt.recordDecision(ctx, meta, false, err.Error(), req.ID)
+		return agent.Wrap(agent.ErrPermissionDenied, meta.kind, err)
 	}
 	if !decision.Allow {
 		reason := decision.Reason
 		if reason == "" {
 			reason = "denied"
 		}
-		rt.recordDecision(ctx, kind, detail, path, false, reason, req.ID)
-		return agent.Wrap(agent.ErrPermissionDenied, kind, fmt.Errorf("%s", reason))
+		rt.recordDecision(ctx, meta, false, reason, req.ID)
+		return agent.Wrap(agent.ErrPermissionDenied, meta.kind, fmt.Errorf("%s", reason))
 	}
-	rt.recordDecision(ctx, kind, detail, path, true, decision.Reason, req.ID)
+	rt.recordDecision(ctx, meta, true, decision.Reason, req.ID)
 	return nil
 }
 
@@ -620,7 +646,7 @@ func (rt *Runtime) needsApproval(ctx context.Context) bool {
 	return st != nil && (st.requireApproval || (st.mode == agent.ModePlan && rt.cfg.PlanRequiresApproval()))
 }
 
-func (rt *Runtime) recordDecision(ctx context.Context, kind, detail, path string, allow bool, reason, id string) {
+func (rt *Runtime) recordDecision(ctx context.Context, meta approvalMeta, allow bool, reason, id string) {
 	st := stateFrom(ctx)
 	if st == nil {
 		return
@@ -630,19 +656,21 @@ func (rt *Runtime) recordDecision(ctx context.Context, kind, detail, path string
 	}
 	inv, name := invocationMeta(ctx)
 	st.add(agent.Event{
-		AgentID: name, TraceID: inv,
+		AgentID: name, ToolCallID: meta.toolCallID, TraceID: inv,
 		RunID:     st.runID,
 		SessionID: st.session,
 		Kind:      agent.EventPermissionRequest,
 		Time:      time.Now().UTC(),
 		Payload: agent.MustPayload(agent.PermissionPayload{
 			AgentID: name, InvocationID: inv,
-			ID:      id,
-			Kind:    kind,
-			Detail:  detail,
-			Path:    path,
-			Allowed: allow,
-			Reason:  reason,
+			ToolName:   meta.toolName,
+			ToolCallID: meta.toolCallID,
+			ID:         id,
+			Kind:       meta.kind,
+			Detail:     meta.detail,
+			Path:       meta.path,
+			Allowed:    allow,
+			Reason:     reason,
 		}),
 	})
 }
