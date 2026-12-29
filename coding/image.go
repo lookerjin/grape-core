@@ -20,7 +20,10 @@ type FileImage struct {
 
 const MaxImageBytes = 1 << 20
 
-var ErrImageTooLarge = errors.New("file image exceeds size limit")
+var (
+	ErrImageTooLarge = errors.New("file image exceeds size limit")
+	ErrFileChanged   = errors.New("file changed since preview")
+)
 
 func (i FileImage) Digest() string {
 	if !i.Exists {
@@ -80,7 +83,7 @@ func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
 			return e
 		}
 		if i.Digest() != expected {
-			return fmt.Errorf("file changed since preview")
+			return ErrFileChanged
 		}
 		return nil
 	}
@@ -92,6 +95,9 @@ func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
 	}
 	if len(next.Data) > MaxImageBytes {
 		return fmt.Errorf("%w: %d bytes", ErrImageTooLarge, MaxImageBytes)
+	}
+	if err = check(); err != nil {
+		return err
 	}
 	dir := filepath.Dir(name)
 	if err = r.root.MkdirAll(dir, 0755); err != nil {

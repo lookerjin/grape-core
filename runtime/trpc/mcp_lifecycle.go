@@ -97,11 +97,7 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 			}
 			set, e := rt.dialMCP(ctx, *next)
 			if e != nil {
-				msg := redactDetail(e.Error(), rt.secretSnapshot())
-				if errors.Is(e, agent.ErrPermissionDenied) {
-					return agent.Wrap(agent.ErrPermissionDenied, "mcp "+name, errors.New(msg))
-				}
-				return errors.New(msg)
+				return e
 			}
 			live, status.Tools = newLiveMCP(ctx, set, rt, mcpKind(*next))
 			status.State = "connected"

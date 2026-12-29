@@ -1,0 +1,41 @@
+name: CI - macOS
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "1"
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.0"
+          cache: true
+      - name: Build
+        timeout-minutes: 10
+        run: go build -v ./...
+      - name: Vet
+        timeout-minutes: 5
+        run: go vet ./...
+      - name: Test
+        timeout-minutes: 15
+        run: go test -json -count=1 -timeout=5m ./...
