@@ -4,15 +4,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func expectedFileMode(t *testing.T, p string, unixWant os.FileMode) os.FileMode {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return unixWant
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
+}
 
 func TestPathBoundaryAndReplaceKeepsMode(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("alpha\nbeta\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	wantMode := expectedFileMode(t, filepath.Join(root, "a.txt"), 0o640)
 	outside := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(outside, []byte("nope"), 0o644); err != nil {
 		t.Fatal(err)
@@ -40,8 +54,8 @@ func TestPathBoundaryAndReplaceKeepsMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
-		t.Fatalf("mode %o", info.Mode().Perm())
+	if info.Mode().Perm() != wantMode {
+		t.Fatalf("mode %o want %o", info.Mode().Perm(), wantMode)
 	}
 	hits, err := Search(root, "beta")
 	if err != nil || len(hits) != 1 || hits[0].Path != "a.txt" {
@@ -56,6 +70,7 @@ func TestReplacePreservesEncodingAndRefusesNonUTF8(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	wantMode := expectedFileMode(t, path, 0o640)
 	if err := Replace(root, "notes.txt", "alpha", "ALPHA", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +86,8 @@ func TestReplacePreservesEncodingAndRefusesNonUTF8(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
-		t.Fatalf("mode %o", info.Mode().Perm())
+	if info.Mode().Perm() != wantMode {
+		t.Fatalf("mode %o want %o", info.Mode().Perm(), wantMode)
 	}
 	binary := filepath.Join(root, "blob.bin")
 	original := []byte{0xff, 0xfe, 'a', 'b'}
@@ -145,5 +160,39 @@ func gitCmd(t *testing.T, dir string, args ...string) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func TestDomainRelativePathsAndBoundaryRejections(t *testing.T) {
+	root := t.TempDir()
+	rel := "nested/模型 data #1 %20.txt"
+	if err := Save(root, rel, "hello\nneedle\n", false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(root, rel)
+	if err != nil || got != "hello\nneedle\n" {
+		t.Fatalf("Read(%q) = %q, %v", rel, got, err)
+	}
+	entries, err := List(root, "nested")
+	if err != nil || len(entries) != 1 || entries[0] != "模型 data #1 %20.txt" {
+		t.Fatalf("List(nested) = %v, %v", entries, err)
+	}
+	hits, _, err := SearchLimited(root, "nested", "needle", SearchLimit{})
+	if err != nil || len(hits) != 1 || hits[0].Path != rel {
+		t.Fatalf("SearchLimited = %#v, %v", hits, err)
+	}
+	files, _, err := Match(root, "nested", "nested/*.txt")
+	if err != nil || len(files) != 1 || files[0] != rel {
+		t.Fatalf("Match = %#v, %v", files, err)
+	}
+
+	reject := []string{"/etc/passwd", "../escape.txt", "nested/../../escape.txt", filepath.Join(root, "a.txt")}
+	if runtime.GOOS == "windows" {
+		reject = append(reject, `C:\Windows\win.ini`, `C:relative.txt`, `\rooted.txt`, `\\server\share\file.txt`, "CON")
+	}
+	for _, bad := range reject {
+		if _, err := cleanPath(bad); err == nil {
+			t.Fatalf("cleanPath(%q) succeeded, want rejection", bad)
+		}
 	}
 }

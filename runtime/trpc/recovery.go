@@ -7,6 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -388,7 +393,7 @@ func (rt *Runtime) Recoveries(ctx context.Context, user, id string) ([]agent.Rec
 }
 
 // RecoveryBackup returns the pre-restore image for an exact session, operation and path.
-func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, path string) (coding.FileImage, error) {
+func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, rel string) (coding.FileImage, error) {
 	ctx, done, e := rt.beginSessionOperation(ctx)
 	if e != nil {
 		return coding.FileImage{}, e
@@ -398,13 +403,44 @@ func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, path 
 	if e := rt.checkpointScope(user, id); e != nil {
 		return image, e
 	}
+	normRoot, e := resolveRecoveryRoot(root, true)
+	if e != nil {
+		return image, e
+	}
+	normPath, e := cleanDomainRel(rel)
+	if e != nil {
+		return image, e
+	}
 	var raw []byte
-	e = rt.turnDB.QueryRowContext(ctx, "SELECT b.image FROM grape_backups b JOIN grape_recoveries r ON r.id=b.op JOIN session_states s ON s.id=r.state_id WHERE s."+sessionScope+" AND b.op=? AND b.root=? AND b.path=?", rt.appName, user, id, op, root, path).Scan(&raw)
+	e = rt.turnDB.QueryRowContext(ctx, "SELECT b.image FROM grape_backups b JOIN grape_recoveries r ON r.id=b.op JOIN session_states s ON s.id=r.state_id WHERE s."+sessionScope+" AND b.op=? AND b.root=? AND b.path=?", rt.appName, user, id, op, normRoot, normPath).Scan(&raw)
 	if e != nil {
 		return image, e
 	}
 	e = json.Unmarshal(raw, &image)
 	return image, e
+}
+
+func resolveRecoveryRoot(root string, allowMissingAbs bool) (string, error) {
+	resolved, err := coding.Resolve(root)
+	if err == nil {
+		return resolved, nil
+	}
+	if allowMissingAbs && errors.Is(err, os.ErrNotExist) && filepath.IsAbs(root) {
+		return filepath.Clean(root), nil
+	}
+	return "", err
+}
+
+func cleanDomainRel(rel string) (string, error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" || filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || (filepath.Separator == '\\' && strings.HasPrefix(rel, `\`)) || filepath.VolumeName(rel) != "" {
+		return "", fmt.Errorf("invalid relative path %q", rel)
+	}
+	clean := path.Clean(filepath.ToSlash(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
+		return "", fmt.Errorf("invalid relative path %q", rel)
+	}
+	return clean, nil
 }
 
 func (rt *Runtime) recoveryRootAllowed(path string) bool {
@@ -437,24 +473,32 @@ func (rt *Runtime) markRestored(ctx context.Context, user, id, run string, f res
 }
 
 // PreviewFile returns the current and proposed file images for a product diff.
-func (rt *Runtime) PreviewFile(ctx context.Context, user, id, run, root, path string) (current, target coding.FileImage, err error) {
+func (rt *Runtime) PreviewFile(ctx context.Context, user, id, run, root, rel string) (current, target coding.FileImage, err error) {
 	ctx, done, e := rt.beginSessionOperation(ctx)
 	if e != nil {
 		return current, target, e
 	}
 	defer done()
+	normRoot, e := resolveRecoveryRoot(root, false)
+	if e != nil {
+		return current, target, agent.ErrPermissionDenied
+	}
+	normPath, e := cleanDomainRel(rel)
+	if e != nil {
+		return current, target, agent.ErrPermissionDenied
+	}
 	_, files, e := rt.restorePlan(ctx, user, id, run)
 	if e != nil {
 		return current, target, e
 	}
 	for _, f := range files {
-		if f.Root == root && f.Path == path && rt.recoveryRootAllowed(root) {
-			d, e := coding.OpenDirectory(root)
+		if f.Root == normRoot && f.Path == normPath && rt.recoveryRootAllowed(normRoot) {
+			d, e := coding.OpenDirectory(normRoot)
 			if e != nil {
 				return current, target, e
 			}
 			defer d.Close()
-			current, e = d.Image(path)
+			current, e = d.Image(normPath)
 			return current, f.image, e
 		}
 	}

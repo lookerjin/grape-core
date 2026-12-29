@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -54,12 +55,16 @@ func Within(root, rel string) (string, error) {
 	if rel == "." {
 		return root, nil
 	}
-	f, err := r.Open(rel)
+	native, err := filepath.Localize(rel)
+	if err != nil {
+		return "", err
+	}
+	f, err := r.Open(native)
 	if err != nil {
 		return "", err
 	}
 	f.Close()
-	return filepath.Join(root, rel), nil
+	return filepath.Join(root, native), nil
 }
 
 func cleanRel(rel string) (string, error) {
@@ -70,12 +75,18 @@ func cleanPath(rel string) (string, error) {
 	if rel == "" || rel == "." {
 		return ".", nil
 	}
-	if filepath.IsAbs(rel) {
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || (filepath.Separator == '\\' && strings.HasPrefix(rel, `\`)) || filepath.VolumeName(rel) != "" {
 		return "", fmt.Errorf("absolute path %q is outside the workspace", rel)
 	}
-	cleaned := filepath.Clean(rel)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+	cleaned := path.Clean(filepath.ToSlash(rel))
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("path escapes workspace")
+	}
+	if !fs.ValidPath(cleaned) {
+		return "", fmt.Errorf("invalid workspace path %q", rel)
+	}
+	if _, err := filepath.Localize(cleaned); err != nil {
+		return "", fmt.Errorf("invalid workspace path %q: %w", rel, err)
 	}
 	return cleaned, nil
 }
@@ -137,14 +148,18 @@ func (r *Directory) ReadPathLimited(rel string, lim ReadLimit) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := r.root.Stat(rel)
+	native, err := filepath.Localize(rel)
+	if err != nil {
+		return "", err
+	}
+	info, err := r.root.Stat(native)
 	if err != nil {
 		return "", err
 	}
 	if info.IsDir() {
 		return "", fmt.Errorf("is a directory")
 	}
-	f, err := r.root.Open(rel)
+	f, err := r.root.Open(native)
 	if err != nil {
 		return "", err
 	}
@@ -344,7 +359,7 @@ func (r *Directory) SearchLimited(rel, substr string, lim SearchLimit) ([]Hit, i
 	}
 	var hits []Hit
 	var skipped int
-	err = fs.WalkDir(r.root.FS(), rel, func(path string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(r.root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -365,7 +380,11 @@ func (r *Directory) SearchLimited(rel, substr string, lim SearchLimit) ([]Hit, i
 			skipped++
 			return nil
 		}
-		b, err := r.root.ReadFile(path)
+		native, err := filepath.Localize(p)
+		if err != nil {
+			return nil
+		}
+		b, err := r.root.ReadFile(native)
 		if err != nil || !utf8.Valid(b) {
 			return nil
 		}
@@ -380,7 +399,7 @@ func (r *Directory) SearchLimited(rel, substr string, lim SearchLimit) ([]Hit, i
 		line := 1
 		for _, chunk := range strings.Split(text, "\n") {
 			if strings.Contains(chunk, substr) {
-				hits = append(hits, Hit{Path: path, Line: line, Text: chunk})
+				hits = append(hits, Hit{Path: p, Line: line, Text: chunk})
 				if lim.MaxHits > 0 && len(hits) >= lim.MaxHits {
 					return fs.SkipAll
 				}
@@ -416,14 +435,18 @@ func (r *Directory) Replace(rel, old, new string, n int) error {
 	if err != nil {
 		return err
 	}
-	info, err := r.root.Stat(rel)
+	native, err := filepath.Localize(rel)
+	if err != nil {
+		return err
+	}
+	info, err := r.root.Stat(native)
 	if err != nil {
 		return err
 	}
 	if info.IsDir() {
 		return fmt.Errorf("is a directory")
 	}
-	b, err := r.root.ReadFile(rel)
+	b, err := r.root.ReadFile(native)
 	if err != nil {
 		return err
 	}
@@ -439,10 +462,10 @@ func (r *Directory) Replace(rel, old, new string, n int) error {
 	}
 	updated := strings.Replace(text, old, new, n)
 	mode := info.Mode().Perm()
-	if err := r.root.WriteFile(rel, []byte(updated), mode); err != nil {
+	if err := r.root.WriteFile(native, []byte(updated), mode); err != nil {
 		return err
 	}
-	return r.root.Chmod(rel, mode)
+	return r.root.Chmod(native, mode)
 }
 
 // Save writes a UTF-8 file inside the workspace.
@@ -463,17 +486,25 @@ func (r *Directory) Save(rel, contents string, overwrite bool) error {
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(rel); dir != "." {
-		if err := r.root.MkdirAll(dir, 0o755); err != nil {
+	native, err := filepath.Localize(rel)
+	if err != nil {
+		return err
+	}
+	if dir := path.Dir(rel); dir != "." {
+		nativeDir, err := filepath.Localize(dir)
+		if err != nil {
+			return err
+		}
+		if err := r.root.MkdirAll(nativeDir, 0o755); err != nil {
 			return err
 		}
 	}
 	if !overwrite {
-		if _, err := r.root.Lstat(rel); err == nil {
+		if _, err := r.root.Lstat(native); err == nil {
 			return fmt.Errorf("file exists")
 		}
 	}
-	return r.root.WriteFile(rel, []byte(contents), 0o644)
+	return r.root.WriteFile(native, []byte(contents), 0o644)
 }
 
 // Match lists files and directories under rel whose path or base name matches
@@ -495,25 +526,26 @@ func (r *Directory) Match(rel, pattern string) (files, dirs []string, err error)
 	if _, err := fs.Stat(r.root.FS(), rel); err != nil {
 		return nil, nil, err
 	}
-	err = fs.WalkDir(r.root.FS(), rel, func(path string, d fs.DirEntry, err error) error {
+	slashPattern := filepath.ToSlash(pattern)
+	err = fs.WalkDir(r.root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if path == rel && d.IsDir() {
+		if p == rel && d.IsDir() {
 			return nil
 		}
-		if pattern != "" {
-			baseOK, _ := filepath.Match(pattern, d.Name())
-			pathOK, _ := filepath.Match(pattern, path)
+		if slashPattern != "" {
+			baseOK, _ := path.Match(slashPattern, d.Name())
+			pathOK, _ := path.Match(slashPattern, p)
 			if !baseOK && !pathOK {
 				return nil
 			}
 		}
 		if d.IsDir() {
-			dirs = append(dirs, path)
+			dirs = append(dirs, p)
 			return nil
 		}
-		files = append(files, path)
+		files = append(files, p)
 		return nil
 	})
 	return files, dirs, err

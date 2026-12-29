@@ -31,8 +31,7 @@ Basic and Coding use a mock model unless `GRAPE_REAL_MODEL=1`. A real call also 
 
 ## Data directory
 
-- Unix: `~/.grape-core`
-- Windows: `%AppData%\grape-core`
+- Linux, macOS, and Windows: `~/.grape-core` (`os.UserHomeDir()` + `filepath.Join()`)
 
 Sessions, plugin installs, memory notes, and the optional journal live under that directory unless config paths override them.
 

@@ -31,7 +31,7 @@ The default list, used when `sandbox.deny_read_mode` is `add`, is the following 
 - `~/.git-credentials`
 - `~/.config/gh`
 
-It also includes the grape-core data directory (`~/.grape-core`, or `%AppData%\grape-core` on Windows) when that directory exists, the SQLite session file when it lives outside that directory and exists, and any `file:` credential path named by MCP `credential_ref` or headers. Missing paths are omitted. `sandbox.deny_read_mode: override` uses only `sandbox.deny_read`. Paths that contain the command workspace are omitted so the workspace grant is not covered by a mask. Bubblewrap scratch directories live in the system temp directory, outside the data directory, so the data directory itself can be masked.
+It also includes the grape-core data directory (`~/.grape-core`) when that directory exists, the SQLite session file when it lives outside that directory and exists, and any `file:` credential path named by MCP `credential_ref` or headers. Missing paths are omitted. `sandbox.deny_read_mode: override` uses only `sandbox.deny_read`. Paths that contain the command workspace are omitted so the workspace grant is not covered by a mask. Bubblewrap scratch directories live in the system temp directory, outside the data directory, so the data directory itself can be masked.
 
 `read_only` never starts a command. The managed profile builder still attaches the same no-access list to `ReadOnlyProfile` for that permission, and to `WorkspaceWriteProfile` for `workspace_write`.
 

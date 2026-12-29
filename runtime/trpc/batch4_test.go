@@ -13,6 +13,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/lookerjin/grape-core/agent"
+	"github.com/lookerjin/grape-core/coding"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -333,12 +334,20 @@ func TestSkillSnapshotServesTheDiscoverChoice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantDir, err := coding.Resolve(filepath.Join(root, "a", "review"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	competingDir, err := coding.Resolve(filepath.Join(root, "b", "review"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir, err := repo.Path("review")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dir != filepath.Join(root, "a", "review") {
-		t.Fatalf("path %s", dir)
+	if dir != wantDir || dir == competingDir {
+		t.Fatalf("path %s want %s (not %s)", dir, wantDir, competingDir)
 	}
 	got, err := repo.Get("review")
 	if err != nil {
@@ -346,6 +355,27 @@ func TestSkillSnapshotServesTheDiscoverChoice(t *testing.T) {
 	}
 	if got.Summary.Description != "first" {
 		t.Fatalf("description %q", got.Summary.Description)
+	}
+
+	// Accessing the exact same temp directory through a symlink alias must
+	// resolve to the same canonical winner and never select the competing dir.
+	alias := filepath.Join(t.TempDir(), "alias-root")
+	if err := os.Symlink(root, alias); err == nil {
+		aliasRepo, err := newSkillSnapshot("earliest", []string{filepath.Join(alias, "a"), filepath.Join(alias, "b")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliasDir, err := aliasRepo.Path("review")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if aliasDir != wantDir || aliasDir == competingDir {
+			t.Fatalf("alias path %s want %s (not %s)", aliasDir, wantDir, competingDir)
+		}
+		aliasGot, err := aliasRepo.Get("review")
+		if err != nil || aliasGot.Summary.Description != "first" {
+			t.Fatalf("alias skill %+v %v", aliasGot, err)
+		}
 	}
 }
 

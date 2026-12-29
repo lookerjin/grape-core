@@ -185,17 +185,18 @@ func (rt *Runtime) previewManagedFile(
 	preview.Root = change.Root
 	preview.Path = change.Path
 	if change.Root != "" && change.Path != "" {
-		preview.TargetPath = filepath.Join(change.Root, change.Path)
+		nativePath := filepath.FromSlash(change.Path)
+		preview.TargetPath = filepath.Join(change.Root, nativePath)
 		if rootArg != "" {
 			detail = op
-			path = filepath.Join(rootArg, change.Path)
+			path = filepath.Join(rootArg, nativePath)
 		} else {
 			detail = change.Path
 			path = change.Path
 		}
 	} else if fileName != "" && rootArg != "" {
 		detail = op
-		path = filepath.Join(rootArg, fileName)
+		path = filepath.Join(rootArg, filepath.FromSlash(fileName))
 	}
 
 	if err != nil {

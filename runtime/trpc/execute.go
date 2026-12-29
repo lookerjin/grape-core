@@ -288,6 +288,9 @@ func (e *commandExecutor) skillCodeExecutor(workspace string) (codeexecutor.Code
 	if workspace == "" {
 		workspace = e.cfg.Workspace.Root
 	}
+	if resolved, err := coding.Resolve(workspace); err == nil {
+		workspace = resolved
+	}
 	isolation, explicitLocal := e.skillTarget()
 	e.skillMu.Lock()
 	defer e.skillMu.Unlock()
@@ -311,8 +314,12 @@ func (e *commandExecutor) skillCodeExecutor(workspace string) (codeexecutor.Code
 		if err := os.MkdirAll(e.sandboxRoot, 0o755); err != nil {
 			return nil, "", agent.Wrap(agent.ErrSandboxUnavailable, "skill", err)
 		}
+		sbRoot := e.sandboxRoot
+		if resolved, err := coding.Resolve(sbRoot); err == nil {
+			sbRoot = resolved
+		}
 		exec = trpcsandbox.New(
-			trpcsandbox.WithWorkspaceRoot(e.sandboxRoot),
+			trpcsandbox.WithWorkspaceRoot(sbRoot),
 			trpcsandbox.WithPermissionProfile(e.profile(workspace)),
 			trpcsandbox.WithShellEnvironmentPolicy(e.envPolicy()),
 		)
@@ -378,6 +385,9 @@ func (e *commandExecutor) profile(workspace string) trpcsandbox.PermissionProfil
 		profile = profile.WithNetworkPolicy(trpcsandbox.NetworkPolicy{Mode: trpcsandbox.NetworkEnabled})
 	}
 	if workspace != "" && e.cfg.Workspace.Permission != agent.PermissionReadOnly {
+		if resolved, err := coding.Resolve(workspace); err == nil {
+			workspace = resolved
+		}
 		profile = profile.WithWritePaths(workspace)
 	}
 	denied, err := e.denyList(workspace)

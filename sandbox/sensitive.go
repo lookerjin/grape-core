@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -125,14 +127,24 @@ func isGlob(raw string) bool {
 
 func normalizeGlob(raw string) (string, error) {
 	raw = strings.TrimPrefix(raw, "file:")
-	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) || filepath.IsAbs(raw) {
+	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) ||
+		strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) ||
+		filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" || hasWindowsDrivePrefix(raw) {
 		return "", fmt.Errorf("sandbox.deny_read glob %q must be workspace-relative; v1.13.0 rejects absolute no-access globs on Linux", raw)
 	}
-	glob := filepath.ToSlash(filepath.Clean(raw))
-	if glob == "." || glob == ".." || strings.HasPrefix(glob, "../") {
+	glob := path.Clean(filepath.ToSlash(raw))
+	if glob == "." || glob == ".." || strings.HasPrefix(glob, "../") || !fs.ValidPath(glob) {
 		return "", fmt.Errorf("sandbox.deny_read glob %q escapes the workspace", raw)
 	}
 	return glob, nil
+}
+
+func hasWindowsDrivePrefix(raw string) bool {
+	if len(raw) < 2 || raw[1] != ':' {
+		return false
+	}
+	c := raw[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func existingPath(home, raw string) (string, bool) {
@@ -173,18 +185,27 @@ func cleanExisting(path string) string {
 	return filepath.Clean(abs)
 }
 
-func coversWorkspace(path, workspace string) bool {
-	if workspace == "" || path == "" {
+func coversWorkspace(p, workspace string) bool {
+	if workspace == "" || p == "" {
 		return false
 	}
-	if path == workspace {
+	p = canonicalIfExists(p)
+	workspace = canonicalIfExists(workspace)
+	if p == workspace {
 		return true
 	}
-	rel, err := filepath.Rel(path, workspace)
+	rel, err := filepath.Rel(p, workspace)
 	if err != nil {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func canonicalIfExists(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
 }
 
 func dropNested(paths []string) []string {

@@ -4,13 +4,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mattn/go-sqlite3"
 )
 
 func TestRegistryDatabasePath(t *testing.T) {
-	for _, name := range []string{"meta.db", "模型 data #1 %20.db"} {
+	names := []string{"meta.db", "模型 data #1 %20.db"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "query ? #1 %20.db")
+	}
+	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			o := Options{Scope: Scope{"app", "alice"}, Database: filepath.Join(t.TempDir(), name), Store: &MemoryStore{}}
 			r, err := Open(o)

@@ -27,11 +27,11 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	dir := os.Getenv("GRAPE_MODEL_DATA")
 	if dir == "" {
-		base, e := os.UserConfigDir()
+		base, e := os.UserHomeDir()
 		if e != nil {
 			return e
 		}
-		dir = filepath.Join(base, "grape-model-example")
+		dir = filepath.Join(base, ".grape-core", "examples", "models")
 	}
 	if len(args) == 0 {
 		args = []string{"catalog"}

@@ -44,7 +44,11 @@ func Discover(policy string, roots ...string) ([]Summary, error) {
 			}
 			return nil, err
 		}
-		found, err := scan(abs)
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, err
+		}
+		found, err := scan(resolved)
 		if err != nil {
 			return nil, err
 		}
