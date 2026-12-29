@@ -73,12 +73,44 @@ func (m *countingModel) GenerateContent(ctx context.Context, req *model.Request)
 
 func (m *countingModel) Info() model.Info { return m.inner.Info() }
 
+var _ model.ProviderDataRequestProjector = (*countingModel)(nil)
+
 func (m *countingModel) ProjectProviderData(data *model.ProviderData) (model.Message, error) {
-	projector, ok := m.inner.(model.ProviderDataProjector)
-	if !ok {
+	return m.ProjectProviderDataWithRequest(nil, data)
+}
+
+func (m *countingModel) ProjectProviderDataWithRequest(request *model.Request, data *model.ProviderData) (model.Message, error) {
+	var (
+		msg model.Message
+		err error
+	)
+	switch projector := m.inner.(type) {
+	case model.ProviderDataRequestProjector:
+		msg, err = projector.ProjectProviderDataWithRequest(request, data)
+	case model.ProviderDataProjector:
+		msg, err = projector.ProjectProviderData(data)
+	default:
 		return model.Message{}, errors.New("selected model cannot project native history")
 	}
-	return projector.ProjectProviderData(data)
+	if err != nil {
+		return model.Message{}, err
+	}
+	if !m.chatGPT {
+		return msg, nil
+	}
+	var bindings map[string]string
+	if request != nil {
+		bindings, err = chatGPTToolBindings(request)
+		if err != nil {
+			return model.Message{}, err
+		}
+	}
+	resolved, err := resolveChatGPTToolCalls(data, msg.ToolCalls, bindings, request != nil)
+	if err != nil {
+		return model.Message{}, err
+	}
+	msg.ToolCalls = resolved
+	return msg, nil
 }
 
 func initialModel(cfg config.Config, injected model.Model) *countingModel {
