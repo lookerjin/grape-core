@@ -197,6 +197,11 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 		if err != nil {
 			return "", err
 		}
+		if part.table == "session_events" {
+			if err := rt.indexSessionEventsTx(ctx, tx, user, dest); err != nil {
+				return "", err
+			}
+		}
 	}
 	var lastFile int64
 	if b.fileID > 0 {
@@ -266,6 +271,7 @@ func (rt *Runtime) RewindSession(ctx context.Context, user, id, run string) (err
 		q    string
 		args []any
 	}{
+		{"DELETE FROM grape_history_search_fts WHERE docid IN (SELECT id FROM session_events WHERE " + sessionScope + " AND id>?)", []any{rt.appName, user, id, b.eventID}},
 		{"DELETE FROM session_events WHERE " + sessionScope + " AND id>?", []any{rt.appName, user, id, b.eventID}},
 		{"DELETE FROM session_track_events WHERE " + sessionScope + " AND id>?", []any{rt.appName, user, id, b.trackID}},
 		{"DELETE FROM session_summaries WHERE " + sessionScope, []any{rt.appName, user, id}},
