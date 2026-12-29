@@ -181,3 +181,156 @@ func TestNilBudgetDefaultsAndExplicitZeroStaysUnlimited(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMCPCredentialBindingAndValidation(t *testing.T) {
+	t.Setenv("TEST_MCP_BIND_SECRET", "super-secret-bind-value-99")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.yaml")
+	body := `
+mcp:
+  servers:
+    - name: alpha
+      transport: streamable
+      url: http://127.0.0.1:9001/mcp
+      credential_ref: env:TEST_MCP_BIND_SECRET
+      credential_binding:
+        server: alpha
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        scope: exact
+        credential_ref: env:TEST_MCP_BIND_SECRET
+  allow_plugin_servers:
+    - name: bundle/demo
+      credential_binding:
+        server: bundle/demo
+        transport: sse
+        endpoint: http://127.0.0.1:9002/sse
+        scope: origin
+        header_refs:
+          Authorization: env:TEST_MCP_BIND_SECRET
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 1 || cfg.MCP.Servers[0].CredentialBinding == nil {
+		t.Fatalf("missing server credential_binding: %+v", cfg.MCP.Servers)
+	}
+	b := cfg.MCP.Servers[0].CredentialBinding
+	if b.Server != "alpha" || b.Transport != "streamable" || b.Endpoint != "http://127.0.0.1:9001/mcp" || b.Scope != "exact" || b.CredentialRef != "env:TEST_MCP_BIND_SECRET" {
+		t.Fatalf("unexpected server binding: %+v", b)
+	}
+	grant, ok := cfg.MCP.AllowPluginServers.Get("bundle/demo")
+	if !ok || grant.CredentialBinding == nil || grant.CredentialBinding.HeaderRefs["Authorization"] != "env:TEST_MCP_BIND_SECRET" {
+		t.Fatalf("unexpected plugin grant binding: %+v", grant)
+	}
+	if red := cfg.RedactedYAML(); strings.Contains(red, "super-secret-bind-value-99") {
+		t.Fatalf("RedactedYAML leaked secret: %s", red)
+	}
+
+	// Reject raw secret in credential_binding and userinfo in endpoint.
+	for name, badYAML := range map[string]string{
+		"raw_secret": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        credential_ref: sk-plaintext
+`,
+		"bad_scope": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        scope: wildcard
+`,
+		"userinfo_endpoint": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://user:pass@127.0.0.1:9001/mcp
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), name+".yaml")
+			if err := os.WriteFile(p, []byte(badYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(p); err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig for %s, got %v", name, err)
+			}
+		})
+	}
+}
+
+func TestSessionSummaryConfigDefaultsAndValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Context.Summary.Enabled {
+		t.Fatal("summary should default off")
+	}
+	if cfg.Context.Summary.KeepRecentTurns == nil || *cfg.Context.Summary.KeepRecentTurns != 1 {
+		t.Fatalf("keep_recent_turns default=%v", cfg.Context.Summary.KeepRecentTurns)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "summary.yaml")
+	body := `
+context:
+  summary:
+    enabled: true
+    keep_recent_turns: 0
+    max_words: 120
+    prompt: "Keep under {max_summary_words} words:\n{conversation_text}"
+    system_prompt: "Be concise."
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Context.Summary.Enabled || loaded.Context.Summary.KeepRecentTurns == nil || *loaded.Context.Summary.KeepRecentTurns != 0 || loaded.Context.Summary.MaxWords != 120 {
+		t.Fatalf("loaded=%+v", loaded.Context.Summary)
+	}
+
+	cases := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"negative keep_recent_turns", func(c *Config) { c.Context.Summary.KeepRecentTurns = Int(-1) }},
+		{"negative max_words", func(c *Config) { c.Context.Summary.MaxWords = -1 }},
+		{"prompt missing conversation_text", func(c *Config) { c.Context.Summary.Prompt = "Summarize this." }},
+		{"system_prompt has conversation_text", func(c *Config) { c.Context.Summary.SystemPrompt = "{conversation_text}" }},
+		{"system_prompt has previous_summary", func(c *Config) { c.Context.Summary.SystemPrompt = "{previous_summary}" }},
+		{"max_words with custom prompt missing placeholder", func(c *Config) {
+			c.Context.Summary.MaxWords = 50
+			c.Context.Summary.Prompt = "{conversation_text}"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Default()
+			tc.mod(&c)
+			err := c.Validate()
+			if err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+				t.Fatalf("expected invalid config error, got %v", err)
+			}
+		})
+	}
+}

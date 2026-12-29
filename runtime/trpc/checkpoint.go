@@ -209,6 +209,11 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 			return "", err
 		}
 	}
+	if b.eventID > 0 {
+		if err := rt.copyCoveredSummariesTx(ctx, tx, user, id, dest, b.eventID); err != nil {
+			return "", err
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,last_file,state,parent_session,parent_run) VALUES(?,?,?,?,?,?,?,?)`, sid, run, last[0], last[1], lastFile, raw, id, run)
 	if err != nil {
 		return "", err

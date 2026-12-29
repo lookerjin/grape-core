@@ -8,10 +8,13 @@ import (
 
 // PluginServerGrant is one user authorization for a plugin MCP server.
 // Name is "plugin/server". Trust "host" allows that stdio server to run
-// on the host. A plugin cannot set this itself.
+// on the host. CredentialBinding optionally binds the plugin's remote
+// credential references to an authorized endpoint. A plugin cannot set either
+// field itself.
 type PluginServerGrant struct {
-	Name  string `yaml:"name" json:"name"`
-	Trust string `yaml:"trust,omitempty" json:"trust,omitempty"`
+	Name              string                `yaml:"name" json:"name"`
+	Trust             string                `yaml:"trust,omitempty" json:"trust,omitempty"`
+	CredentialBinding *MCPCredentialBinding `yaml:"credential_binding,omitempty" json:"credential_binding,omitempty"`
 }
 
 // PluginGrants is the user allow list. YAML accepts a bare name or a map.
