@@ -251,4 +251,18 @@ func TestRecoveryAndPreviewAcrossWorkspaceAliasAndSymlinkRetarget(t *testing.T) 
 	if _, _, err := rt.PreviewFile(ctx, "u", "s", baseRun, aliasWS, "nested/doc.txt"); err == nil {
 		t.Fatal("PreviewFile matched after alias symlink was retargeted")
 	}
+	// Missing/non-existent root must never pass PreviewFile permission checks,
+	// and invalid relative paths must be rejected by both RecoveryBackup and PreviewFile.
+	missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+	if _, _, err := rt.PreviewFile(ctx, "u", "s", baseRun, missingRoot, "nested/doc.txt"); err == nil {
+		t.Fatal("PreviewFile accepted missing root")
+	}
+	for _, badRel := range []string{"", ".", "../escape.txt", "/etc/passwd"} {
+		if _, err := rt.RecoveryBackup(ctx, "u", "s", rec.ID, resolvedWS, badRel); err == nil {
+			t.Fatalf("RecoveryBackup accepted invalid path %q", badRel)
+		}
+		if _, _, err := rt.PreviewFile(ctx, "u", "s", baseRun, resolvedWS, badRel); err == nil {
+			t.Fatalf("PreviewFile accepted invalid path %q", badRel)
+		}
+	}
 }

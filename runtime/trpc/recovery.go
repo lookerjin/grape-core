@@ -7,11 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -407,7 +404,7 @@ func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, rel s
 	if e != nil {
 		return image, e
 	}
-	normPath, e := cleanDomainRel(rel)
+	normPath, e := cleanRecoveryFilePath(rel)
 	if e != nil {
 		return image, e
 	}
@@ -420,6 +417,10 @@ func (rt *Runtime) RecoveryBackup(ctx context.Context, user, id, op, root, rel s
 	return image, e
 }
 
+// resolveRecoveryRoot canonicalizes an existing workspace root via coding.Resolve.
+// allowMissingAbs is strictly limited to read-only historical backup lookups
+// (RecoveryBackup) scoped by (app, user, session, op) after a workspace is removed;
+// it must never be enabled for writes or permission checks.
 func resolveRecoveryRoot(root string, allowMissingAbs bool) (string, error) {
 	resolved, err := coding.Resolve(root)
 	if err == nil {
@@ -431,14 +432,13 @@ func resolveRecoveryRoot(root string, allowMissingAbs bool) (string, error) {
 	return "", err
 }
 
-func cleanDomainRel(rel string) (string, error) {
-	rel = strings.TrimSpace(rel)
-	if rel == "" || filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || (filepath.Separator == '\\' && strings.HasPrefix(rel, `\`)) || filepath.VolumeName(rel) != "" {
-		return "", fmt.Errorf("invalid relative path %q", rel)
+func cleanRecoveryFilePath(rel string) (string, error) {
+	clean, err := coding.CleanPath(rel)
+	if err != nil {
+		return "", err
 	}
-	clean := path.Clean(filepath.ToSlash(rel))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
-		return "", fmt.Errorf("invalid relative path %q", rel)
+	if clean == "." {
+		return "", fmt.Errorf("file path is required")
 	}
 	return clean, nil
 }
@@ -483,7 +483,7 @@ func (rt *Runtime) PreviewFile(ctx context.Context, user, id, run, root, rel str
 	if e != nil {
 		return current, target, agent.ErrPermissionDenied
 	}
-	normPath, e := cleanDomainRel(rel)
+	normPath, e := cleanRecoveryFilePath(rel)
 	if e != nil {
 		return current, target, agent.ErrPermissionDenied
 	}

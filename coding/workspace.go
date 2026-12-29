@@ -67,8 +67,16 @@ func Within(root, rel string) (string, error) {
 	return filepath.Join(root, native), nil
 }
 
-func cleanRel(rel string) (string, error) {
+// CleanPath validates and normalizes a workspace-relative path into a clean
+// slash-separated domain path (io/fs.ValidPath) that passes filepath.Localize
+// on the current OS. Absolute, root-relative, volume-qualified, and escaping
+// paths are rejected.
+func CleanPath(rel string) (string, error) {
 	return cleanPath(strings.TrimSpace(rel))
+}
+
+func cleanRel(rel string) (string, error) {
+	return CleanPath(rel)
 }
 
 func cleanPath(rel string) (string, error) {
