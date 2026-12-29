@@ -63,20 +63,8 @@ func runDiagnosticsSubprocess(t *testing.T, caseName string, extraEnv ...string)
 	return outBuf.String(), errBuf.String(), exitCode, err
 }
 
-func buildStdioMCPFixture(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "mcpstdio")
-	build := exec.Command("go", "build", "-o", bin, "./testdata/mcpstdio")
-	build.Dir = moduleRoot(t)
-	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build mcpstdio fixture: %v\n%s", err, out)
-	}
-	return bin
-}
-
 func TestDiagnosticsQuietIsolatedStreams(t *testing.T) {
-	bin := buildStdioMCPFixture(t)
+	bin := buildStdioFixtureBin(t)
 	stdout, stderr, exitCode, err := runDiagnosticsSubprocess(t, "quiet_streams", diagnosticsHelperMCPBinEnv+"="+bin)
 	if err != nil || exitCode != 0 {
 		t.Fatalf("quiet_streams failed: exit=%d err=%v\nstdout:\n%s\nstderr:\n%s", exitCode, err, stdout, stderr)
@@ -107,7 +95,7 @@ func TestDiagnosticsQuietIsolatedStreams(t *testing.T) {
 }
 
 func TestDiagnosticsDefaultPreservesUpstreamBehavior(t *testing.T) {
-	bin := buildStdioMCPFixture(t)
+	bin := buildStdioFixtureBin(t)
 	for _, caseName := range []string{"default_unconfigured", "default_explicit"} {
 		t.Run(caseName, func(t *testing.T) {
 			stdout, stderr, exitCode, err := runDiagnosticsSubprocess(t, caseName, diagnosticsHelperMCPBinEnv+"="+bin)

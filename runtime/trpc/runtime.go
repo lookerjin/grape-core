@@ -301,7 +301,11 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if opts.ArtifactService == nil && cfg.Artifacts.Enabled {
 		opts.ArtifactService = NewMemoryArtifactService()
 	}
-	db, err := sql.Open("sqlite3", cfg.Session.Path+"?_busy_timeout=5000&_foreign_keys=on")
+	dsn, err := paths.SQLiteFileURI(cfg.Session.Path, "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL")
+	if err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "sqlite uri", err)
+	}
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "open sqlite", err)
 	}
@@ -764,11 +768,17 @@ func resolvePaths(cfg config.Config, dataDir string) (config.Config, error) {
 	if cfg.Session.Path, err = paths.Expand(cfg.Session.Path); err != nil {
 		return cfg, agent.Wrap(agent.ErrInvalidConfig, "session.path", err)
 	}
+	if cfg.Session.Path, err = filepath.Abs(cfg.Session.Path); err != nil {
+		return cfg, agent.Wrap(agent.ErrInvalidConfig, "session.path", err)
+	}
 	if cfg.Workspace.Root == "" {
 		cfg.Workspace.Root = "."
 	}
 	if cfg.Workspace.Root, err = paths.Expand(cfg.Workspace.Root); err != nil {
 		return cfg, agent.Wrap(agent.ErrInvalidConfig, "workspace.root", err)
+	}
+	if resolved, err := coding.Resolve(cfg.Workspace.Root); err == nil {
+		cfg.Workspace.Root = resolved
 	}
 	if cfg.Memory.Root == "" {
 		cfg.Memory.Root = filepath.Join(dataDir, "memory")
@@ -868,10 +878,14 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	if workspace == "" {
 		workspace = rt.cfg.Workspace.Root
 	}
-	workspace, err = filepath.Abs(workspace)
-	if err != nil {
-		unlock()
-		return nil, agent.Invalid("workspace", err)
+	if resolved, resolveErr := coding.Resolve(workspace); resolveErr == nil {
+		workspace = resolved
+	} else {
+		workspace, err = filepath.Abs(workspace)
+		if err != nil {
+			unlock()
+			return nil, agent.Invalid("workspace", err)
+		}
 	}
 	if err := rt.checkProfile(req); err != nil {
 		unlock()

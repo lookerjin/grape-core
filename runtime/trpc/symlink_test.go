@@ -2,9 +2,10 @@ package trpcruntime
 
 import (
 	"context"
+	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -81,19 +82,30 @@ func TestWorkspaceFileToolsRejectSymlinks(t *testing.T) {
 }
 
 func TestSandboxSymlinkThenHostFileTool(t *testing.T) {
-	if _, err := exec.LookPath("bwrap"); err != nil {
-		t.Fatal("bubblewrap is required")
-	}
 	secretDir := t.TempDir()
 	secret := filepath.Join(secretDir, "id_rsa")
 	if err := os.WriteFile(secret, []byte("PRIVATE-KEY"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ws := t.TempDir()
+	cmdArgs, err := json.Marshal(struct {
+		Argv []string `json:"argv"`
+	}{Argv: []string{"ln", "-s", secret, "leak"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	script := []string{
-		"run_command\n" + `{"argv":["ln","-s",` + quote(secret) + `,"leak"]}`,
+		"run_command\n" + string(cmdArgs),
 		`read_file` + "\n" + `{"file_name":"leak"}`,
 		`save_file` + "\n" + `{"file_name":"leak","contents":"PWNED","overwrite":true}`,
+	}
+	if runtime.GOOS == "windows" {
+		// Windows managed run_command fails closed before creating leak; skip
+		// the follow-up save_file (which would legitimately create a regular
+		// workspace file named "leak") so we verify zero host side effects.
+		script = script[:2]
+	} else {
+		requireManagedSandbox(t)
 	}
 	events := runScript(t, ws, agent.PermissionWorkspaceWrite, sandbox.ModeManaged, script)
 	blob := eventBlob(events)
@@ -104,8 +116,21 @@ func TestSandboxSymlinkThenHostFileTool(t *testing.T) {
 	if err != nil || string(got) != "PRIVATE-KEY" {
 		t.Fatalf("save_file wrote through the symlink: %q %v", got, err)
 	}
-	if _, err := os.Lstat(filepath.Join(ws, "leak")); err != nil {
-		t.Fatal("expected the symlink to exist inside the workspace")
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(blob, "sandbox unavailable") {
+			t.Fatalf("expected windows managed run_command to fail closed:\n%s", blob)
+		}
+		if _, err := os.Lstat(filepath.Join(ws, "leak")); !os.IsNotExist(err) {
+			t.Fatalf("windows managed command created workspace side effect: %v", err)
+		}
+		return
+	}
+	info, err := os.Lstat(filepath.Join(ws, "leak"))
+	if err != nil {
+		t.Fatalf("expected the symlink to exist inside the workspace: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected leak to be a symlink planted by run_command, got mode %v (blob:\n%s)", info.Mode(), blob)
 	}
 }
 
@@ -163,10 +188,6 @@ func eventBlob(events []agent.Event) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
-}
-
-func quote(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
 func itoa(n int) string {

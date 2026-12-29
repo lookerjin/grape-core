@@ -24,7 +24,7 @@ func TestPlanSaveAndReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanSave create: %v", err)
 	}
-	if create.Action != "create" || create.Before.Exists || create.Before.Digest() != "absent" || string(create.After.Data) != "hello\n" {
+	if create.Path != "nested/new.txt" || create.Action != "create" || create.Before.Exists || create.Before.Digest() != "absent" || string(create.After.Data) != "hello\n" {
 		t.Fatalf("unexpected create plan: %+v", create)
 	}
 	if _, err := os.Stat(filepath.Join(root, "nested")); !errors.Is(err, os.ErrNotExist) {
@@ -57,11 +57,13 @@ func TestPlanSaveAndReplace(t *testing.T) {
 	}
 
 	// Replace computes exact diff and preserves mode.
-	if err := os.Chmod(filepath.Join(root, "nested/new.txt"), 0o640); err != nil {
+	nestedFile := filepath.Join(root, "nested", "new.txt")
+	if err := os.Chmod(nestedFile, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	wantMode := expectedFileMode(t, nestedFile, 0o640)
 	rep, err := dir.PlanReplace("nested/new.txt", "hello", "world", 1)
-	if err != nil || rep.Action != "replace" || rep.After.Mode.Perm() != 0o640 {
+	if err != nil || rep.Path != "nested/new.txt" || rep.Action != "replace" || rep.After.Mode.Perm() != wantMode {
 		t.Fatalf("unexpected replace plan: %+v err=%v", rep, err)
 	}
 	repDiff, _ := UnifiedDiff(rep.Path, rep.Before, rep.After, 0)

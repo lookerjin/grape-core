@@ -5,37 +5,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
 // DataDir is the default root for sessions, plugins, and memory.
 //
-// On Windows this is %AppData%\grape-core. On other systems it is
-// ~/.grape-core. The Windows layout is selected from GOOS; it has not been
-// executed on a Windows machine in this repository's Linux verification.
+// Linux, macOS, and Windows all use ~/.grape-core under os.UserHomeDir.
 func DataDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	configDir := ""
-	if runtime.GOOS == "windows" {
-		configDir, err = os.UserConfigDir()
-		if err != nil {
-			return "", err
-		}
-	}
-	return dataDir(runtime.GOOS, home, configDir)
+	return dataDir(home)
 }
 
-func dataDir(goos, home, configDir string) (string, error) {
-	if goos == "windows" {
-		if strings.TrimSpace(configDir) == "" {
-			return "", fmt.Errorf("windows config dir is empty")
-		}
-		return filepath.Join(configDir, "grape-core"), nil
-	}
+func dataDir(home string) (string, error) {
 	if strings.TrimSpace(home) == "" {
 		return "", fmt.Errorf("home dir is empty")
 	}

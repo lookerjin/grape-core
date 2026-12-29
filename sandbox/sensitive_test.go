@@ -79,7 +79,40 @@ func TestSensitivePathsOverrideAndGlob(t *testing.T) {
 	if len(got.Globs) != 1 || got.Globs[0] != "secrets/*.pem" {
 		t.Fatalf("globs %#v", got.Globs)
 	}
-	if _, err := SensitivePaths(DenyRequest{Mode: "override", Extra: []string{"/tmp/*.pem"}}); err == nil {
-		t.Fatal("expected absolute glob rejection")
+	for _, bad := range []string{
+		"/tmp/*.pem",
+		`\tmp\*.pem`,
+		`C:\secret\*.pem`,
+		`C:*.pem`,
+		`\\server\share\*.pem`,
+		"../escape/*.pem",
+		filepath.Join(t.TempDir(), "*.pem"),
+	} {
+		if _, err := SensitivePaths(DenyRequest{Mode: "override", Extra: []string{bad}}); err == nil {
+			t.Fatalf("expected absolute/escaping glob rejection for %q", bad)
+		}
+	}
+}
+
+func TestSensitivePathsWorkspaceAliasNotMasked(t *testing.T) {
+	realParent := t.TempDir()
+	realWS := filepath.Join(realParent, "ws")
+	if err := os.MkdirAll(realWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasParent := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(realParent, aliasParent); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	got, err := SensitivePaths(DenyRequest{
+		Mode:      "override",
+		Extra:     []string{aliasParent},
+		Workspace: realWS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Paths) != 0 {
+		t.Fatalf("parent alias covering workspace should be omitted, got %#v", got.Paths)
 	}
 }

@@ -10,7 +10,7 @@
 | `danger_full_access` | any | host process, isolation `none` |
 | any write mode | `external` | the named `sandbox.Backend` after `Healthy` |
 
-Managed mode on Linux uses tRPC bubblewrap. The preflight runs `/bin/true` inside the sandbox. If bubblewrap is missing or the preflight fails, `Execute` returns `agent.ErrSandboxUnavailable` and does not run the command on the host.
+Managed mode on Linux uses tRPC bubblewrap and runs `/bin/true` as its preflight probe. Managed mode on macOS uses tRPC Seatbelt (`sandbox-exec`) and runs `/usr/bin/true` as its preflight probe. Neither searches `PATH`. If the backend is missing or the preflight fails, `Execute` returns `agent.ErrSandboxUnavailable` and does not run the command on the host.
 
 A managed command inherits the core shell environment (`PATH`, `HOME`, `LANG`, `TERM`, and the other startup variables), not the full host environment. Names that look like secrets are removed. `sandbox.env_allow` replaces that list. `HOME` inside the sandbox is the workspace home, not the host home.
 
@@ -31,7 +31,7 @@ The default list, used when `sandbox.deny_read_mode` is `add`, is the following 
 - `~/.git-credentials`
 - `~/.config/gh`
 
-It also includes the grape-core data directory (`~/.grape-core`, or `%AppData%\grape-core` on Windows) when that directory exists, the SQLite session file when it lives outside that directory and exists, and any `file:` credential path named by MCP `credential_ref` or headers. Missing paths are omitted. `sandbox.deny_read_mode: override` uses only `sandbox.deny_read`. Paths that contain the command workspace are omitted so the workspace grant is not covered by a mask. Bubblewrap scratch directories live in the system temp directory, outside the data directory, so the data directory itself can be masked.
+It also includes the grape-core data directory (`~/.grape-core`) when that directory exists, the SQLite session file when it lives outside that directory and exists, and any `file:` credential path named by MCP `credential_ref` or headers. Missing paths are omitted. `sandbox.deny_read_mode: override` uses only `sandbox.deny_read`. Paths that contain the command workspace are omitted so the workspace grant is not covered by a mask. Bubblewrap scratch directories live in the system temp directory, outside the data directory, so the data directory itself can be masked.
 
 `read_only` never starts a command. The managed profile builder still attaches the same no-access list to `ReadOnlyProfile` for that permission, and to `WorkspaceWriteProfile` for `workspace_write`.
 
@@ -47,6 +47,6 @@ Skill execution uses `skill_run` when `skills.knowledge_only` is false. `workspa
 
 Workspace file tools use `os.Root`. A symlink whose target is outside the workspace is rejected. An absolute symlink is also rejected, even when the target is inside the workspace. That is an `os.Root` limit, not a separate policy.
 
-Stdio MCP, after `trust: host`, is started with a minimal environment on Linux (`env -i` plus `PATH`, `HOME`, `LANG`, `TERM`, and the other shell startup names). On Windows the upstream stdio client is started as given, so the server still inherits the host environment. That path was not executed here.
+Stdio MCP, after `trust: host`, is started with a minimal environment on Unix (`env -i` plus `PATH`, `HOME`, `LANG`, `TERM`, and the other shell startup names). On Windows a temporary adapter pinned to `trpc-mcp-go@v0.0.21` scrubs non-allowlisted host environment variables snapshotted at launch to empty values case-insensitively before `CreateProcessW` while preserving the minimal Windows core variables (`PATH`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `SYSTEMDRIVE`). Because upstream `trpc-mcp-go@v0.0.21` prepends `os.Environ()` inside `startProcess()`, variables newly added concurrently between snapshot and process start cannot be scrubbed; this temporary layer is scoped for removal once upstream provides `CleanEnv` and fixes post-`Wait` stdio close.
 
 Git status and diff are fixed argv inspections. They are not the sandbox command path, and they do not stage files.

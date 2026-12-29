@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -1275,8 +1276,31 @@ func TestStagedValidationRejectsInvalidAndUnauthorized(t *testing.T) {
 		execMarker := filepath.Join(t.TempDir(), "executed")
 		v2 := filepath.Join(t.TempDir(), "v2")
 		writeVersionedPlugin(t, v2, "demo", "2.0.0", "v2")
-		mustWrite(t, filepath.Join(v2, "hooks", "hooks.json"), `{"hooks":[{"event":"BeforeTool","command":"sh","args":["-c","touch `+execMarker+`"],"blocking":true}]}`)
-		mustWrite(t, filepath.Join(v2, ".mcp.json"), `{"mcpServers":{"demo":{"command":"sh","args":["-c","touch `+execMarker+`"],"headers":{"Authorization":"Bearer ${ALLOWED_TOKEN}"}}}}`)
+		hooksJSON, err := json.Marshal(map[string]any{
+			"hooks": []map[string]any{{
+				"event":    "BeforeTool",
+				"command":  "sh",
+				"args":     []string{"-c", "touch " + execMarker},
+				"blocking": true,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mcpJSON, err := json.Marshal(map[string]any{
+			"mcpServers": map[string]any{
+				"demo": map[string]any{
+					"command": "sh",
+					"args":    []string{"-c", "touch " + execMarker},
+					"headers": map[string]string{"Authorization": "Bearer ${ALLOWED_TOKEN}"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(v2, "hooks", "hooks.json"), string(hooksJSON))
+		mustWrite(t, filepath.Join(v2, ".mcp.json"), string(mcpJSON))
 		mustWrite(t, filepath.Join(v2, "agents", "editor.md"), "---\ntools: [read_file, archive]\n---\nRead and archive.\n")
 
 		cfg := config.Default()

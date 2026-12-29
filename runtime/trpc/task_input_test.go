@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,13 +234,15 @@ func TestTaskInputExistingSessionBufferMutationAndRestart(t *testing.T) {
 
 	verifyInput(rt, host)
 
-	// Verify session.db is protected 0600 and tasks.json / journal / list do not leak input, attachments, or credentials.
+	// Verify session.db is protected 0600 on Unix and tasks.json / journal / list do not leak input, attachments, or credentials.
 	info, err := os.Stat(rt.cfg.Session.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("session.db perm=%o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("session.db perm=%o, want 0600", perm)
+		}
 	}
 	indexRaw, err := os.ReadFile(host.index)
 	if err != nil {

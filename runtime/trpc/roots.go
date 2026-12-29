@@ -35,9 +35,16 @@ func (rt *Runtime) fileRoot(ctx context.Context, fallback, root string) (*coding
 		}
 		return d, func() { d.Close() }, nil
 	}
-	d := rt.extraRoots[root]
-	if d == nil {
-		return nil, nil, agent.Wrap(agent.ErrPermissionDenied, "root", fmt.Errorf("ungranted directory"))
+	if d := rt.extraRoots[root]; d != nil {
+		return d, func() {}, nil
 	}
-	return d, func() {}, nil
+	// Allow lookup by the already-pinned canonical root identity without
+	// re-resolving post-New symlinks on the caller's argument.
+	clean := filepath.Clean(root)
+	for _, d := range rt.extraRoots {
+		if d.Path() == clean {
+			return d, func() {}, nil
+		}
+	}
+	return nil, nil, agent.Wrap(agent.ErrPermissionDenied, "root", fmt.Errorf("ungranted directory"))
 }

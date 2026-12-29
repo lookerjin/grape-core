@@ -2,7 +2,9 @@ package memory
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -42,14 +44,14 @@ func (s *Store) Root() string { return s.root }
 
 // Put writes a note under a relative Markdown path and refreshes the index.
 func (s *Store) Put(rel, body string) error {
-	rel = filepath.Clean(rel)
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("memory path escapes the root")
+	clean, native, err := cleanNoteRel(rel)
+	if err != nil {
+		return err
 	}
-	if !strings.HasSuffix(rel, ".md") || rel == "MEMORY.md" {
+	if !strings.HasSuffix(clean, ".md") || clean == "MEMORY.md" {
 		return fmt.Errorf("memory notes must be markdown files other than MEMORY.md")
 	}
-	full := filepath.Join(s.root, rel)
+	full := filepath.Join(s.root, native)
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return err
 	}
@@ -61,15 +63,31 @@ func (s *Store) Put(rel, body string) error {
 
 // Read returns one note.
 func (s *Store) Read(rel string) (string, error) {
-	rel = filepath.Clean(rel)
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("memory path escapes the root")
+	_, native, err := cleanNoteRel(rel)
+	if err != nil {
+		return "", err
 	}
-	b, err := os.ReadFile(filepath.Join(s.root, rel))
+	b, err := os.ReadFile(filepath.Join(s.root, native))
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+func cleanNoteRel(rel string) (string, string, error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" || filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || (filepath.Separator == '\\' && strings.HasPrefix(rel, `\`)) || filepath.VolumeName(rel) != "" {
+		return "", "", fmt.Errorf("memory path escapes the root")
+	}
+	clean := path.Clean(filepath.ToSlash(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
+		return "", "", fmt.Errorf("memory path escapes the root")
+	}
+	native, err := filepath.Localize(clean)
+	if err != nil {
+		return "", "", fmt.Errorf("memory path escapes the root")
+	}
+	return clean, native, nil
 }
 
 // Recall returns notes whose path or body contains query. Matching is
@@ -80,15 +98,16 @@ func (s *Store) Recall(query string) ([]Entry, error) {
 		return nil, nil
 	}
 	var hits []Entry
-	err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(s.root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") || d.Name() == "MEMORY.md" {
 			return err
 		}
-		b, err := os.ReadFile(path)
+		b, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(s.root, path)
+		rel, _ := filepath.Rel(s.root, p)
+		rel = filepath.ToSlash(rel)
 		text := string(b)
 		if !strings.Contains(strings.ToLower(rel), query) && !strings.Contains(strings.ToLower(text), query) {
 			return nil

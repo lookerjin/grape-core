@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -269,13 +268,7 @@ func TestReadToolsAreNotPromptedInReadOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(t.TempDir(), "mcpstdio")
-	build := exec.Command("go", "build", "-o", bin, "./testdata/mcpstdio")
-	build.Dir = moduleRoot(t)
-	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build server: %v\n%s", err, out)
-	}
+	bin := buildStdioFixtureBin(t)
 	cfg := config.Default()
 	cfg.Workspace.Permission = agent.PermissionReadOnly
 	cfg.Approvals.Required = true

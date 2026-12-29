@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,8 +37,17 @@ func TestRunFileChangesMultiWriteManualEditAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("v0\n"), 0o640); err != nil {
+	appFile := filepath.Join(ws, "app.go")
+	if err := os.WriteFile(appFile, []byte("v0\n"), 0o640); err != nil {
 		t.Fatal(err)
+	}
+	wantAppMode := os.FileMode(0o640)
+	if runtime.GOOS == "windows" {
+		info, err := os.Stat(appFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAppMode = info.Mode().Perm()
 	}
 
 	cfg := testConfig(t)
@@ -126,8 +136,8 @@ func TestRunFileChangesMultiWriteManualEditAndRestart(t *testing.T) {
 		beforeExists                      bool
 		mode                              os.FileMode
 	}{
-		{resolvedWS, "app.go", "save_file", "v0\n", "v1\n", true, 0o640},
-		{resolvedWS, "app.go", "replace_content", "v1\n", "v2\n", true, 0o640},
+		{resolvedWS, "app.go", "save_file", "v0\n", "v1\n", true, wantAppMode},
+		{resolvedWS, "app.go", "replace_content", "v1\n", "v2\n", true, wantAppMode},
 		{resolvedExtra, "note.txt", "save_file", "", "extra-v1\n", false, 0o644},
 	}
 	for i, w := range want1 {

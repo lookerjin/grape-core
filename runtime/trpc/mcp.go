@@ -268,7 +268,11 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 		Timeout:   server.Timeout,
 	}
 	if cfg.Transport == "stdio" {
-		cfg.Command, cfg.Args = minimalStdioEnv(server.Command, server.Args)
+		if runtime.GOOS == "windows" {
+			cfg.Env = minimalStdioEnvWindows(os.Environ(), nil)
+		} else {
+			cfg.Command, cfg.Args = minimalStdioEnv(server.Command, server.Args)
+		}
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 20 * time.Second
@@ -297,7 +301,7 @@ func (rt *Runtime) dialMCP(ctx context.Context, server mcp.Server) (tool.ToolSet
 	}
 	initCtx, cancelInit := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancelInit()
-	set := trpcmcp.NewMCPToolSet(cfg, options...)
+	set := newMCPToolSetForConfig(cfg, options...)
 	initErr := set.Init(initCtx)
 	if probe != nil {
 		probe.finish()

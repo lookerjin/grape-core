@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/google/uuid"
@@ -32,13 +33,17 @@ func (i FileImage) Digest() string {
 	return fmt.Sprintf("%o:%x", i.Mode.Perm(), sha256.Sum256(i.Data))
 }
 func (r *Directory) Path() string { return r.root.Name() }
-func (r *Directory) Image(path string) (FileImage, error) {
+func (r *Directory) Image(rel string) (FileImage, error) {
 	var image FileImage
-	name, err := cleanRel(path)
+	name, err := cleanRel(rel)
 	if err != nil {
 		return image, err
 	}
-	info, err := r.root.Lstat(name)
+	native, err := filepath.Localize(name)
+	if err != nil {
+		return image, err
+	}
+	info, err := r.root.Lstat(native)
 	if errors.Is(err, os.ErrNotExist) {
 		return image, nil
 	}
@@ -48,7 +53,7 @@ func (r *Directory) Image(path string) (FileImage, error) {
 	if !info.Mode().IsRegular() {
 		return image, fmt.Errorf("snapshot requires a regular file")
 	}
-	f, err := r.root.Open(name)
+	f, err := r.root.Open(native)
 	if err != nil {
 		return image, err
 	}
@@ -72,8 +77,12 @@ func (r *Directory) Image(path string) (FileImage, error) {
 
 // ReplaceImage rechecks the expected image immediately before replacing the
 // path. An independent writer can still change it between the check and rename.
-func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
-	name, err := cleanRel(path)
+func (r *Directory) ReplaceImage(rel, expected string, next FileImage) error {
+	name, err := cleanRel(rel)
+	if err != nil {
+		return err
+	}
+	native, err := filepath.Localize(name)
 	if err != nil {
 		return err
 	}
@@ -91,7 +100,7 @@ func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
 		if e := check(); e != nil {
 			return e
 		}
-		return r.root.Remove(name)
+		return r.root.Remove(native)
 	}
 	if len(next.Data) > MaxImageBytes {
 		return fmt.Errorf("%w: %d bytes", ErrImageTooLarge, MaxImageBytes)
@@ -99,16 +108,24 @@ func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
 	if err = check(); err != nil {
 		return err
 	}
-	dir := filepath.Dir(name)
-	if err = r.root.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, ".grape-restore-"+uuid.NewString())
-	f, err := r.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	dir := path.Dir(name)
+	nativeDir, err := filepath.Localize(dir)
 	if err != nil {
 		return err
 	}
-	defer r.root.Remove(tmp)
+	if err = r.root.MkdirAll(nativeDir, 0755); err != nil {
+		return err
+	}
+	tmp := path.Join(dir, ".grape-restore-"+uuid.NewString())
+	nativeTmp, err := filepath.Localize(tmp)
+	if err != nil {
+		return err
+	}
+	f, err := r.root.OpenFile(nativeTmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer r.root.Remove(nativeTmp)
 	if _, err = f.Write(next.Data); err == nil {
 		err = f.Chmod(next.Mode.Perm())
 	}
@@ -125,5 +142,5 @@ func (r *Directory) ReplaceImage(path, expected string, next FileImage) error {
 	if err = check(); err != nil {
 		return err
 	}
-	return r.root.Rename(tmp, name)
+	return r.root.Rename(nativeTmp, native)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -112,9 +113,19 @@ func TestManagedFileApprovalPreviewScenarios(t *testing.T) {
 	}
 
 	// Prepare fixtures in workspace.
-	if err := os.WriteFile(filepath.Join(ws, "notes.txt"), []byte("line1\nold\n"), 0o640); err != nil {
+	notesFile := filepath.Join(ws, "notes.txt")
+	if err := os.WriteFile(notesFile, []byte("line1\nold\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	wantNotesMode := os.FileMode(0o640)
+	if runtime.GOOS == "windows" {
+		info, err := os.Stat(notesFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantNotesMode = info.Mode().Perm()
+	}
+	wantNotesPrefix := fmt.Sprintf("%o:", wantNotesMode)
 	if err := os.WriteFile(filepath.Join(ws, "code.go"), []byte("a := 1\nb := 1\nc := 1\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -243,12 +254,12 @@ func TestManagedFileApprovalPreviewScenarios(t *testing.T) {
 	// 1: overwrite
 	p = got[1].FileChange
 	if !p.Previewable || p.Action != agent.FileChangeOverwrite || !p.BeforeExists ||
-		!strings.HasPrefix(p.BeforeDigest, "640:") || !strings.HasPrefix(p.AfterDigest, "640:") ||
+		!strings.HasPrefix(p.BeforeDigest, wantNotesPrefix) || !strings.HasPrefix(p.AfterDigest, wantNotesPrefix) ||
 		p.Before != "line1\nold\n" || p.After != "line1\nnew\n" ||
 		!strings.Contains(p.Diff, "-old\n+new\n") || p.Truncated {
 		t.Fatalf("unexpected overwrite preview: %+v", p)
 	}
-	if info, err := os.Stat(p.TargetPath); err != nil || info.Mode().Perm() != 0o640 {
+	if info, err := os.Stat(p.TargetPath); err != nil || info.Mode().Perm() != wantNotesMode {
 		t.Fatalf("overwrite mode changed: %v", err)
 	}
 	if b, err := os.ReadFile(p.TargetPath); err != nil || string(b) != "line1\nnew\n" {

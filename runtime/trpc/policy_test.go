@@ -3,9 +3,11 @@ package trpcruntime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +223,12 @@ func TestKnowledgeOnlyFalseUsesSandboxExecutor(t *testing.T) {
 	}
 	defer rt.Close()
 	built, err := rt.agentFactory(context.Background(), trpcagent.RunOptions{})
+	if runtime.GOOS == "windows" {
+		if err == nil || !errors.Is(err, agent.ErrSandboxUnavailable) {
+			t.Fatalf("windows managed skill executor err=%v, want ErrSandboxUnavailable", err)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,8 +298,8 @@ func TestSkillRunUsesTheSelectedExecutor(t *testing.T) {
 		{"danger", agent.PermissionDangerFullAccess, sandbox.ModeManaged, true, sandbox.IsolationNone, "host-ok"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.wantLocal {
-				requireLinuxSandbox(t)
+			if !tc.wantLocal && runtime.GOOS != "windows" {
+				requireManagedSandbox(t)
 			}
 			dir := t.TempDir()
 			writeSkill(t, filepath.Join(dir, "skills"))
@@ -324,6 +332,12 @@ func TestSkillRunUsesTheSelectedExecutor(t *testing.T) {
 			h, err := rt.Start(context.Background(), agent.RunRequest{
 				UserID: "u", SessionID: "skill-" + tc.name, Workspace: dir, Message: "run",
 			})
+			if !tc.wantLocal && runtime.GOOS == "windows" {
+				if err == nil || !errors.Is(err, agent.ErrSandboxUnavailable) {
+					t.Fatalf("windows managed skill_run err=%v, want ErrSandboxUnavailable", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

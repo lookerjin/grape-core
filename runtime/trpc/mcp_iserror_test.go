@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,18 +19,6 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
-
-func buildMCPStdioBin(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "mcpstdio")
-	build := exec.Command("go", "build", "-o", bin, "./testdata/mcpstdio")
-	build.Dir = moduleRoot(t)
-	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build server: %v\n%s", err, out)
-	}
-	return bin
-}
 
 func collectToolEndsBySuffix(t *testing.T, events []agent.Event) map[string]agent.ToolPayload {
 	t.Helper()
@@ -90,7 +76,7 @@ func historyToolRows(rows []agent.HistoryMessage) map[string]agent.HistoryMessag
 }
 
 func TestMCPStdioIsErrorSameBodyEmptyTruncatedTransportAndHistoryReopen(t *testing.T) {
-	bin := buildMCPStdioBin(t)
+	bin := buildStdioFixtureBin(t)
 	dataDir := t.TempDir()
 	const secret = "mcp-iserror-secret-987654"
 	t.Setenv("GRAPE_MCP_TEST_SECRET", secret)
@@ -200,6 +186,7 @@ func TestMCPStdioIsErrorSameBodyEmptyTruncatedTransportAndHistoryReopen(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rt.Close()
 
 	h, err := rt.Start(context.Background(), agent.RunRequest{
 		UserID: "u", SessionID: "mcp-outcomes", Message: "run all cases",
@@ -323,7 +310,7 @@ func TestMCPStdioIsErrorSameBodyEmptyTruncatedTransportAndHistoryReopen(t *testi
 }
 
 func TestMCPStdioProcessExitTransportError(t *testing.T) {
-	bin := buildMCPStdioBin(t)
+	bin := buildStdioFixtureBin(t)
 	dataDir := t.TempDir()
 	cfg := quietConfig(t)
 	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
@@ -347,6 +334,7 @@ func TestMCPStdioProcessExitTransportError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rt.Close()
 	h, err := rt.Start(context.Background(), agent.RunRequest{
 		UserID: "u", SessionID: "exit-sess", Message: "trigger process exit",
 	})
@@ -540,6 +528,7 @@ func TestMCPConcurrentSameNameToolsDoNotMixStatus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer rt.Close()
 		liveSet.rt = rt
 		for _, item := range liveSet.tools {
 			if ht, ok := item.(*hostMCPTool); ok {
@@ -635,7 +624,7 @@ func TestMCPConcurrentSameNameToolsDoNotMixStatus(t *testing.T) {
 	})
 
 	t.Run("concurrent_sessions_stdio", func(t *testing.T) {
-		bin := buildMCPStdioBin(t)
+		bin := buildStdioFixtureBin(t)
 		dataDir := t.TempDir()
 		cfg := quietConfig(t)
 		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
@@ -662,6 +651,7 @@ func TestMCPConcurrentSameNameToolsDoNotMixStatus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer rt.Close()
 
 		var wg sync.WaitGroup
 		type outcome struct {
