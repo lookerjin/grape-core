@@ -330,12 +330,15 @@ func TestManagedSandboxDeniesHostListener(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Fatal("python3 is required to dial the test listener")
 	}
-	script := fmt.Sprintf("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", %d), 2)'", port)
+	script := fmt.Sprintf("echo DIAL_START; python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", %d), 2)'", port)
 	res, err := execer.Execute(context.Background(), sandbox.Request{
 		Workspace: dir,
 		Argv:      []string{"sh", "-c", script},
 		Timeout:   15 * time.Second,
 	})
+	if !strings.Contains(res.Stdout, "DIAL_START") {
+		t.Fatalf("sandbox command did not reach dial step, stdout %q stderr %s err %v", res.Stdout, res.Stderr, err)
+	}
 	if err == nil && res.ExitCode == 0 {
 		t.Fatalf("restricted sandbox connected, stdout %q stderr %s", res.Stdout, res.Stderr)
 	}
@@ -530,7 +533,7 @@ func TestManagedCommandDoesNotInheritHostSecrets(t *testing.T) {
 		if hasToolMessage(req) {
 			return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}}, nil
 		}
-		return toolCall("run_command", `{"argv":["printenv","FAKE_API_KEY"]}`), nil
+		return toolCall("run_command", `{"argv":["sh","-c","printf 'ENV_CHECK:%s\\n' \"${FAKE_API_KEY:-}\""]}`), nil
 	})
 	if runtime.GOOS != "windows" {
 		requireManagedSandbox(t)
@@ -555,6 +558,9 @@ func TestManagedCommandDoesNotInheritHostSecrets(t *testing.T) {
 			t.Fatalf("expected windows managed command to fail closed: %s", blob)
 		}
 		return
+	}
+	if !strings.Contains(blob, "ENV_CHECK:") {
+		t.Fatalf("managed command did not execute inside workspace: %s", blob)
 	}
 	if !strings.Contains(blob, "managed") {
 		t.Fatalf("command did not run in the managed sandbox: %s", blob)

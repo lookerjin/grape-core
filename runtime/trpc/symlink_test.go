@@ -125,8 +125,12 @@ func TestSandboxSymlinkThenHostFileTool(t *testing.T) {
 		}
 		return
 	}
-	if _, err := os.Lstat(filepath.Join(ws, "leak")); err != nil {
-		t.Fatal("expected the symlink to exist inside the workspace")
+	info, err := os.Lstat(filepath.Join(ws, "leak"))
+	if err != nil {
+		t.Fatalf("expected the symlink to exist inside the workspace: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected leak to be a symlink planted by run_command, got mode %v (blob:\n%s)", info.Mode(), blob)
 	}
 }
 

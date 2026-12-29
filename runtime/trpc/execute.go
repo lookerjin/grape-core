@@ -288,7 +288,7 @@ func (e *commandExecutor) managed(ctx context.Context, req sandbox.Request) (san
 	}
 	spec := codeexecutor.RunProgramSpec{
 		Cmd:      "sh",
-		Args:     append([]string{"-c", `cd "$1" && shift && exec "$@"`, "sh", req.Workspace}, req.Argv...),
+		Args:     append([]string{"-c", `cd -P "$1" && shift && exec "$@"`, "sh", req.Workspace}, req.Argv...),
 		Env:      env,
 		Timeout:  timeout,
 		Cwd:      "work",
