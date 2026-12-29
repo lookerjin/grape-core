@@ -911,3 +911,536 @@ func TestExplicitSummaryConcurrencyAndStaleOverwriteProtection(t *testing.T) {
 		}
 	})
 }
+
+func TestExplicitSummaryOverWindowBoundedBatchesAndContinuity(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var sumPrompts []string
+	var batchNum int
+	mdl := mockmodel.New("over-window", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		if isSummaryRequest(req) {
+			mu.Lock()
+			batchNum++
+			n := batchNum
+			prompt := req.Messages[len(req.Messages)-1].Content
+			sumPrompts = append(sumPrompts, prompt)
+			mu.Unlock()
+			return &model.Response{
+				Choices: []model.Choice{{Message: model.NewAssistantMessage("BATCH_SUM_" + string(rune('0'+n)))}},
+				Usage: &model.Usage{
+					PromptTokens:     10,
+					CompletionTokens: 5,
+					TotalTokens:      15,
+				},
+			}, nil
+		}
+		return &model.Response{
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("reply:" + lastUserText(req))}},
+		}, nil
+	})
+
+	// Shrink EventLimit to 4 while persisting 4 turns (8 events) to reproduce the
+	// over-window prefix gap and verify bounded multi-batch rolling coverage.
+	cfg := quietConfig(t)
+	cfg.Session.EventLimit = 4
+	cfg.Context.Summary.Enabled = true
+	rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	for _, msg := range []string{"turn1-prefix-marker", "turn2-marker", "turn3-marker", "turn4-recent-marker"} {
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+	}
+
+	res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("SummarizeSession over window: %v", err)
+	}
+	if res.Status != agent.SessionSummaryCreated || res.Summary != "BATCH_SUM_2" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.Usage == nil || res.Usage.PromptTokens != 20 || res.Usage.CompletionTokens != 10 || res.Usage.TotalTokens != 30 {
+		t.Fatalf("expected accumulated usage across 2 batches, got %+v", res.Usage)
+	}
+
+	mu.Lock()
+	prompts := append([]string(nil), sumPrompts...)
+	mu.Unlock()
+	if len(prompts) != 2 {
+		t.Fatalf("expected 2 bounded summary batches, got %d: %v", len(prompts), prompts)
+	}
+	// Batch 1 MUST cover the earliest prefix (turn1 + turn2) and NOT include turn3 or recent turn4.
+	if !strings.Contains(prompts[0], "turn1-prefix-marker") || !strings.Contains(prompts[0], "turn2-marker") {
+		t.Fatalf("batch 1 dropped prefix turns: %s", prompts[0])
+	}
+	if strings.Contains(prompts[0], "turn3-marker") || strings.Contains(prompts[0], "turn4-recent-marker") {
+		t.Fatalf("batch 1 exceeded bounded window or included recent turn: %s", prompts[0])
+	}
+	// Batch 2 MUST roll forward from Batch 1's summary + turn3, without re-reading turn1/turn2 or touching recent turn4.
+	if !strings.Contains(prompts[1], "BATCH_SUM_1") || !strings.Contains(prompts[1], "turn3-marker") {
+		t.Fatalf("batch 2 broke rolling continuity: %s", prompts[1])
+	}
+	if strings.Contains(prompts[1], "turn1-prefix-marker") || strings.Contains(prompts[1], "turn4-recent-marker") {
+		t.Fatalf("batch 2 repeated prefix or included recent turn: %s", prompts[1])
+	}
+
+	// Next turn receives BATCH_SUM_2 + preserved recent turn4, without repeating turn1..turn3.
+	runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "turn5-probe"})
+	reqs := mdl.Requests()
+	turn5 := reqs[len(reqs)-1]
+	if !strings.Contains(requestSystemText(turn5), "BATCH_SUM_2") {
+		t.Fatalf("turn 5 missing final rolling summary: %q", requestSystemText(turn5))
+	}
+	for _, msg := range turn5.Messages {
+		if msg.Role == model.RoleSystem {
+			continue
+		}
+		if strings.Contains(msg.Content, "turn1-prefix-marker") || strings.Contains(msg.Content, "turn2-marker") || strings.Contains(msg.Content, "turn3-marker") {
+			t.Fatalf("turn 5 repeated summarized turns: %+v", turn5.Messages)
+		}
+	}
+	if !requestHasText(turn5, "turn4-recent-marker") || !requestHasText(turn5, "turn5-probe") {
+		t.Fatalf("turn 5 missing recent turn4 or new turn5: %+v", turn5.Messages)
+	}
+
+	// Add 4 more turns (turn6..turn9, 8 more events > EventLimit=4) and summarize again.
+	for _, msg := range []string{"turn6-marker", "turn7-marker", "turn8-marker", "turn9-recent-marker"} {
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+	}
+	res2, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+	if err != nil || res2.Status != agent.SessionSummaryCreated {
+		t.Fatalf("second over-window summarize: %+v err=%v", res2, err)
+	}
+	mu.Lock()
+	laterPrompts := append([]string(nil), sumPrompts[2:]...)
+	mu.Unlock()
+	// Uncovered turns before turn9 are turn4, turn5, turn6, turn7, turn8 (5 turns = 10 events -> 3 batches of 4,4,2).
+	if len(laterPrompts) != 3 {
+		t.Fatalf("expected 3 follow-up batches for turns 4..8, got %d", len(laterPrompts))
+	}
+	if !strings.Contains(laterPrompts[0], "BATCH_SUM_2") || !strings.Contains(laterPrompts[0], "turn4-recent-marker") || !strings.Contains(laterPrompts[0], "turn5-probe") {
+		t.Fatalf("follow-up batch 1 missed turn4/turn5: %s", laterPrompts[0])
+	}
+	if !strings.Contains(laterPrompts[1], "turn6-marker") || !strings.Contains(laterPrompts[1], "turn7-marker") {
+		t.Fatalf("follow-up batch 2 missed turn6/turn7: %s", laterPrompts[1])
+	}
+	if !strings.Contains(laterPrompts[2], "turn8-marker") || strings.Contains(laterPrompts[2], "turn9-recent-marker") {
+		t.Fatalf("follow-up batch 3 boundary mismatch: %s", laterPrompts[2])
+	}
+
+	// Repeating with no new turns is a 0-call no_content.
+	callsBefore := rt.ModelCalls()
+	if noop, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); err != nil || noop.Status != agent.SessionSummaryNoContent || rt.ModelCalls() != callsBefore {
+		t.Fatalf("repeat over-window no_content failed: %+v err=%v", noop, err)
+	}
+}
+
+func TestExplicitSummaryMultiEventToolTurnExceedingWindow(t *testing.T) {
+	ctx := context.Background()
+	lookup := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+		return "ATOMIC_TOOL_RESULT", nil
+	}, function.WithName("lookup"))
+
+	var sumCalls atomic.Int32
+	var lastSumPrompt atomic.Value
+	mdl := mockmodel.New("tool-exceeds-window", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		if isSummaryRequest(req) {
+			sumCalls.Add(1)
+			lastSumPrompt.Store(req.Messages[len(req.Messages)-1].Content)
+			return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("TOOL_TURN_SUMMARY")}}}, nil
+		}
+		if requestHasText(req, "run-tool-turn") && !requestHasText(req, "recent-turn") {
+			for _, msg := range req.Messages {
+				if msg.Role == model.RoleTool {
+					return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("tool-turn-done")}}}, nil
+				}
+			}
+			return mockmodel.ToolCall("lookup", "{}"), nil
+		}
+		return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("ok:" + lastUserText(req))}}}, nil
+	})
+
+	// EventLimit=3 is smaller than Turn 1's 4-event tool round.
+	cfg := quietConfig(t)
+	cfg.Session.EventLimit = 3
+	cfg.Context.Summary.Enabled = true
+	rt, err := New(Options{
+		Config:    &cfg,
+		DataDir:   t.TempDir(),
+		Model:     mdl,
+		ToolSpecs: []ToolSpec{{Tool: lookup, Kind: "read"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "run-tool-turn"})
+	runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "recent-turn"})
+
+	res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+	if err != nil || res.Status != agent.SessionSummaryCreated {
+		t.Fatalf("SummarizeSession: %+v err=%v", res, err)
+	}
+	if sumCalls.Load() != 1 {
+		t.Fatalf("expected 1 atomic batch for single tool turn, got %d", sumCalls.Load())
+	}
+	prompt, _ := lastSumPrompt.Load().(string)
+	if !strings.Contains(prompt, "run-tool-turn") || !strings.Contains(prompt, "ATOMIC_TOOL_RESULT") || !strings.Contains(prompt, "tool-turn-done") {
+		t.Fatalf("atomic tool turn incomplete in summary prompt: %s", prompt)
+	}
+	if strings.Contains(prompt, "recent-turn") {
+		t.Fatalf("recent turn leaked into summary prompt: %s", prompt)
+	}
+}
+
+func TestExplicitSummaryMidBatchInterruptFailureAndWriteError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("mid_batch_model_failure_and_resume", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		var failSecond atomic.Bool
+		failSecond.Store(true)
+		var prompts []string
+		var mu sync.Mutex
+
+		mdl := mockmodel.New("mid-fail", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				n := batchCalls.Add(1)
+				mu.Lock()
+				prompts = append(prompts, req.Messages[len(req.Messages)-1].Content)
+				mu.Unlock()
+				if n == 2 && failSecond.Load() {
+					return nil, errors.New("batch 2 transient failure")
+				}
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("SUM_STEP_" + string(rune('0'+n)))}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+
+		cfg := quietConfig(t)
+		cfg.Session.EventLimit = 4
+		cfg.Context.Summary.Enabled = true
+		rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		for _, msg := range []string{"m1", "m2", "m3", "m4-recent"} {
+			runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+		}
+
+		// Batch 1 (m1, m2) persists; Batch 2 (m3) fails -> returns ErrModel without advancing past m2.
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrModel) {
+			t.Fatalf("expected ErrModel on batch 2 failure, got %v", err)
+		}
+		persisted, err := rt.readPersistedSummary(ctx, session.Key{AppName: rt.appName, UserID: "u", SessionID: "s"}, rt.appName, 0)
+		if err != nil || persisted == nil || persisted.Summary != "SUM_STEP_1" {
+			t.Fatalf("expected Batch 1 persisted cleanly, got %+v err=%v", persisted, err)
+		}
+
+		// Retry continues from Batch 1's anchor and ONLY summarizes m3 (no rework of m1/m2).
+		failSecond.Store(false)
+		res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+		if err != nil || res.Status != agent.SessionSummaryCreated || res.Summary != "SUM_STEP_3" {
+			t.Fatalf("resume after batch 2 failure: %+v err=%v", res, err)
+		}
+		mu.Lock()
+		p3 := prompts[len(prompts)-1]
+		mu.Unlock()
+		if !strings.Contains(p3, "SUM_STEP_1") || !strings.Contains(p3, "m3") || strings.Contains(p3, "m1") || strings.Contains(p3, "m4-recent") {
+			t.Fatalf("resume prompt did not continue cleanly from batch 1 anchor: %s", p3)
+		}
+	})
+
+	t.Run("mid_batch_cancel_and_resume", func(t *testing.T) {
+		var batchCalls atomic.Int32
+		secondEntered := make(chan struct{})
+		mdl := mockmodel.New("mid-cancel", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				n := batchCalls.Add(1)
+				if n == 2 {
+					close(secondEntered)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("CANCEL_STEP_" + string(rune('0'+n)))}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+
+		cfg := quietConfig(t)
+		cfg.Session.EventLimit = 4
+		cfg.Context.Summary.Enabled = true
+		rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		for _, msg := range []string{"c1", "c2", "c3", "c4-recent"} {
+			runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+		}
+
+		cctx, cancel := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := rt.SummarizeSession(cctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+			errCh <- e
+		}()
+		select {
+		case <-secondEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("batch 2 not entered")
+		}
+		cancel()
+		if err := <-errCh; !errors.Is(err, agent.ErrRunCancelled) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected ErrRunCancelled on batch 2 cancel, got %v", err)
+		}
+		// Resume completes remaining batch 2 cleanly.
+		res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+		if err != nil || res.Status != agent.SessionSummaryCreated {
+			t.Fatalf("resume after cancel failed: %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("sqlite_write_failure_does_not_advance", func(t *testing.T) {
+		mdl := mockmodel.New("write-fail", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("SHOULD_NOT_PERSIST")}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+		cfg := quietConfig(t)
+		cfg.Context.Summary.Enabled = true
+		rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "w1"})
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "w2"})
+
+		if _, err := rt.nativeDB.ExecContext(ctx, `CREATE TRIGGER test_fail_summary_write BEFORE INSERT ON session_summaries BEGIN SELECT RAISE(ABORT, 'simulated write error'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected ErrSession on SQLite write error, got %v", err)
+		}
+		persisted, err := rt.readPersistedSummary(ctx, session.Key{AppName: rt.appName, UserID: "u", SessionID: "s"}, rt.appName, 0)
+		if err != nil || persisted != nil {
+			t.Fatalf("summary persisted despite write failure: %+v err=%v", persisted, err)
+		}
+		if _, err := rt.nativeDB.ExecContext(ctx, `DROP TRIGGER test_fail_summary_write`); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); err != nil || res.Status != agent.SessionSummaryCreated {
+			t.Fatalf("retry after write failure: %+v err=%v", res, err)
+		}
+	})
+}
+
+func TestExplicitSummaryBrokenAnchorPageEpochAndRewindMidBatch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deleted_anchor_fails_closed_without_model_call", func(t *testing.T) {
+		var sumCalls atomic.Int32
+		mdl := mockmodel.New("broken-anchor", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				sumCalls.Add(1)
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("INITIAL_SUM")}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+		cfg := quietConfig(t)
+		cfg.Context.Summary.Enabled = true
+		rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "a1"})
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "a2"})
+		res, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"})
+		if err != nil || res.Status != agent.SessionSummaryCreated {
+			t.Fatalf("initial summary: %+v err=%v", res, err)
+		}
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "a3"})
+
+		// Delete the persisted anchor event from session_events.
+		if _, err := rt.nativeDB.ExecContext(ctx, `DELETE FROM session_events WHERE app_name=? AND user_id=? AND session_id=? AND json_extract(CAST(event AS TEXT),'$.id')=?`,
+			rt.appName, "u", "s", res.BoundaryEventID); err != nil {
+			t.Fatal(err)
+		}
+		callsBefore := sumCalls.Load()
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrHistoryAnchorNotFound) || !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected ErrHistoryAnchorNotFound+ErrSession, got %v", err)
+		}
+		if sumCalls.Load() != callsBefore {
+			t.Fatal("broken anchor still invoked summary model")
+		}
+	})
+
+	t.Run("anchorless_summary_fails_closed", func(t *testing.T) {
+		var sumCalls atomic.Int32
+		mdl := mockmodel.New("anchorless", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				sumCalls.Add(1)
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("NEW_SUM")}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+		cfg := quietConfig(t)
+		cfg.Context.Summary.Enabled = true
+		rt, err := New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "l1"})
+		runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: "l2"})
+
+		nowNs := time.Now().UTC().UnixNano()
+		if _, err := rt.nativeDB.ExecContext(ctx, `INSERT INTO session_summaries(app_name, user_id, session_id, filter_key, summary, updated_at, expires_at, deleted_at)
+			VALUES(?, ?, ?, ?, ?, ?, NULL, NULL)`, rt.appName, "u", "s", rt.appName, []byte(`{"summary":"LEGACY_NO_BOUNDARY"}`), nowNs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrHistoryAnchorNotFound) || !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected ErrHistoryAnchorNotFound on anchorless summary, got %v", err)
+		}
+		if sumCalls.Load() != 0 {
+			t.Fatal("anchorless summary invoked model")
+		}
+	})
+
+	t.Run("broken_page_vanished_upper_bound_between_batches", func(t *testing.T) {
+		var rt *Runtime
+		var batchCalls atomic.Int32
+		mdl := mockmodel.New("broken-page", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				n := batchCalls.Add(1)
+				if n == 1 {
+					// Delete Turn 3's events (which include summarizeUpper) while Batch 1 is running
+					// so Batch 2 encounters a broken page before reaching summarizeUpper.
+					_, _ = rt.nativeDB.ExecContext(context.Background(), `DELETE FROM session_events WHERE app_name=? AND user_id=? AND session_id=? AND CAST(event AS TEXT) LIKE '%bp3%'`,
+						rt.appName, "u", "s")
+				}
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("BP_SUM_" + string(rune('0'+n)))}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+		cfg := quietConfig(t)
+		cfg.Session.EventLimit = 4
+		cfg.Context.Summary.Enabled = true
+		var err error
+		rt, err = New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		for _, msg := range []string{"bp1", "bp2", "bp3", "bp4-recent"} {
+			runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+		}
+
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrHistoryAnchorNotFound) || !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected broken page ErrHistoryAnchorNotFound+ErrSession, got %v", err)
+		}
+		if batchCalls.Load() != 1 {
+			t.Fatalf("expected batch 2 to fail before calling model, got calls=%d", batchCalls.Load())
+		}
+	})
+
+	t.Run("session_epoch_change_mid_batch_fails_closed", func(t *testing.T) {
+		var rt *Runtime
+		var batchCalls atomic.Int32
+		mdl := mockmodel.New("epoch-shift", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				n := batchCalls.Add(1)
+				if n == 1 {
+					// Shift session_states.created_at to simulate delete + recreate mid-summary.
+					_, _ = rt.nativeDB.ExecContext(context.Background(), `UPDATE session_states SET created_at = created_at + 1000 WHERE app_name=? AND user_id=? AND session_id=? AND deleted_at IS NULL`,
+						rt.appName, "u", "s")
+				}
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("EPOCH_SUM")}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+		cfg := quietConfig(t)
+		cfg.Session.EventLimit = 4
+		cfg.Context.Summary.Enabled = true
+		var err error
+		rt, err = New(Options{Config: &cfg, DataDir: t.TempDir(), Model: mdl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		for _, msg := range []string{"ep1", "ep2", "ep3", "ep4-recent"} {
+			runCompletedTurn(t, rt, agent.RunRequest{UserID: "u", SessionID: "s", Message: msg})
+		}
+		if _, err := rt.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected ErrSession on epoch shift, got %v", err)
+		}
+		persisted, err := rt.readPersistedSummary(ctx, session.Key{AppName: rt.appName, UserID: "u", SessionID: "s"}, rt.appName, 0)
+		if err != nil || persisted != nil {
+			t.Fatalf("summary persisted across epoch shift: %+v err=%v", persisted, err)
+		}
+	})
+
+	t.Run("rewind_between_batches_blocks_stale_continuation", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := quietConfig(t)
+		cfg.Session.EventLimit = 4
+		cfg.Context.Summary.Enabled = true
+
+		var rt2 *Runtime
+		var h1ID string
+		var batchCalls atomic.Int32
+		mdl1 := mockmodel.New("rewind-mid", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if isSummaryRequest(req) {
+				n := batchCalls.Add(1)
+				if n == 2 {
+					// Rewind on rt2 while Batch 2 is in flight.
+					if e := rt2.RewindSession(context.Background(), "u", "s", h1ID); e != nil {
+						t.Errorf("rt2 rewind failed: %v", e)
+					}
+				}
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("RW_MID_" + string(rune('0'+n)))}}}, nil
+			}
+			return mockmodel.Echo(ctx, req)
+		})
+
+		rt1, err := New(Options{Config: &cfg, DataDir: dir, Model: mdl1, TurnCheckpoints: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt1.Close()
+		rt2, err = New(Options{Config: &cfg, DataDir: dir, Model: mockmodel.New("rt2", mockmodel.Echo), TurnCheckpoints: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt2.Close()
+
+		h1 := runCompletedTurn(t, rt1, agent.RunRequest{UserID: "u", SessionID: "s", Message: "rw1"})
+		h1ID = h1.ID()
+		runCompletedTurn(t, rt1, agent.RunRequest{UserID: "u", SessionID: "s", Message: "rw2"})
+		runCompletedTurn(t, rt1, agent.RunRequest{UserID: "u", SessionID: "s", Message: "rw3"})
+		runCompletedTurn(t, rt1, agent.RunRequest{UserID: "u", SessionID: "s", Message: "rw4-recent"})
+
+		if _, err := rt1.SummarizeSession(ctx, agent.SessionSummaryRequest{UserID: "u", SessionID: "s"}); !errors.Is(err, agent.ErrSession) {
+			t.Fatalf("expected ErrSession after mid-batch rewind, got %v", err)
+		}
+		// Session summaries must remain cleared after rewind (no resurrection by Batch 2).
+		persisted, err := rt2.readPersistedSummary(ctx, session.Key{AppName: rt2.appName, UserID: "u", SessionID: "s"}, rt2.appName, 0)
+		if err != nil || persisted != nil {
+			t.Fatalf("stale summary resurrected after mid-batch rewind: %+v err=%v", persisted, err)
+		}
+	})
+}

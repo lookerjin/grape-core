@@ -121,6 +121,43 @@ type historyCursor struct {
 	eventID   string
 }
 
+type historyEventPage struct {
+	rows             []historyEventRow
+	sessionCreatedNs int64
+	anchorRow        *historyEventRow
+	nextRow          *historyEventRow
+	hasBefore        bool
+	hasAfter         bool
+}
+
+type historyPageReadOptions struct {
+	expectedCreatedNs int64
+}
+
+func (r historyEventRow) cursor() historyCursor {
+	return historyCursor{
+		rowID:     r.rowID,
+		createdNs: r.createdNs,
+		eventID:   r.event.ID,
+	}
+}
+
+func compareHistoryRow(a, b historyEventRow) int {
+	if a.createdNs < b.createdNs {
+		return -1
+	}
+	if a.createdNs > b.createdNs {
+		return 1
+	}
+	if a.rowID < b.rowID {
+		return -1
+	}
+	if a.rowID > b.rowID {
+		return 1
+	}
+	return 0
+}
+
 func (rt *Runtime) validateHistoryPageOptions(userID, sessionID string, opts agent.HistoryPageOptions) (agent.HistoryDirection, *historyCursor, string, error) {
 	if opts.Limit <= 0 || opts.Limit > agent.MaxHistoryPageLimit {
 		return "", nil, "", agent.Invalid("limit", fmt.Errorf("must be between 1 and %d", agent.MaxHistoryPageLimit))
@@ -158,12 +195,29 @@ func (rt *Runtime) readHistoryEventPage(
 	cur *historyCursor,
 	anchorEventID string,
 ) ([]historyEventRow, bool, bool, error) {
+	page, err := rt.readHistoryEventPageWithOpts(ctx, key, dir, limit, cur, anchorEventID, historyPageReadOptions{})
+	if err != nil {
+		return nil, false, false, err
+	}
+	return page.rows, page.hasBefore, page.hasAfter, nil
+}
+
+func (rt *Runtime) readHistoryEventPageWithOpts(
+	ctx context.Context,
+	key session.Key,
+	dir agent.HistoryDirection,
+	limit int,
+	cur *historyCursor,
+	anchorEventID string,
+	opts historyPageReadOptions,
+) (historyEventPage, error) {
+	var empty historyEventPage
 	tx, err := rt.nativeDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, false, ctxErr
+			return empty, ctxErr
 		}
-		return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+		return empty, agent.Wrap(agent.ErrSession, "history", err)
 	}
 	defer tx.Rollback()
 
@@ -180,19 +234,23 @@ AND deleted_at IS NULL`,
 		time.Now().UTC().UnixNano(),
 	).Scan(&sessionCreatedNs)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, false, agent.Wrap(agent.ErrSession, "history", agent.ErrSessionNotFound)
+		return empty, agent.Wrap(agent.ErrSession, "history", agent.ErrSessionNotFound)
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, false, ctxErr
+			return empty, ctxErr
 		}
-		return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+		return empty, agent.Wrap(agent.ErrSession, "history", err)
+	}
+	if opts.expectedCreatedNs > 0 && sessionCreatedNs != opts.expectedCreatedNs {
+		return empty, agent.Wrap(agent.ErrSession, "history", errStaleSummary)
 	}
 
 	var (
 		hasAnchor       bool
 		anchorCreatedNs int64
 		anchorRowID     int64
+		anchorRow       *historyEventRow
 	)
 	switch {
 	case cur != nil:
@@ -214,24 +272,25 @@ AND deleted_at IS NULL`,
 			sessionCreatedNs,
 		).Scan(&eventBytes, &createdNs)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
+			return empty, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
 		}
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, false, false, ctxErr
+				return empty, ctxErr
 			}
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+			return empty, agent.Wrap(agent.ErrSession, "history", err)
 		}
 		var anchorEvt event.Event
 		if err := json.Unmarshal(eventBytes, &anchorEvt); err != nil {
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", fmt.Errorf("unmarshal anchor event: %w", err))
+			return empty, agent.Wrap(agent.ErrSession, "history", fmt.Errorf("unmarshal anchor event: %w", err))
 		}
 		if createdNs != cur.createdNs || anchorEvt.ID != cur.eventID {
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
+			return empty, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
 		}
 		hasAnchor = true
 		anchorCreatedNs = cur.createdNs
 		anchorRowID = cur.rowID
+		anchorRow = &historyEventRow{rowID: cur.rowID, createdNs: createdNs, event: anchorEvt}
 
 	case anchorEventID != "":
 		quotedID, _ := json.Marshal(anchorEventID)
@@ -251,20 +310,22 @@ ORDER BY created_at ASC, id ASC`,
 		)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, false, false, ctxErr
+				return empty, ctxErr
 			}
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+			return empty, agent.Wrap(agent.ErrSession, "history", err)
 		}
 		for rows.Next() {
 			row, scanErr := scanHistoryEventRow(rows)
 			if scanErr != nil {
 				rows.Close()
-				return nil, false, false, agent.Wrap(agent.ErrSession, "history", scanErr)
+				return empty, agent.Wrap(agent.ErrSession, "history", scanErr)
 			}
 			if row.event.ID == anchorEventID {
 				hasAnchor = true
 				anchorCreatedNs = row.createdNs
 				anchorRowID = row.rowID
+				copied := row
+				anchorRow = &copied
 				break
 			}
 		}
@@ -272,12 +333,12 @@ ORDER BY created_at ASC, id ASC`,
 		rows.Close()
 		if iterErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, false, false, ctxErr
+				return empty, ctxErr
 			}
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", iterErr)
+			return empty, agent.Wrap(agent.ErrSession, "history", iterErr)
 		}
 		if !hasAnchor {
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
+			return empty, agent.Wrap(agent.ErrSession, "history", agent.ErrHistoryAnchorNotFound)
 		}
 	}
 
@@ -329,9 +390,9 @@ LIMIT ?`
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, false, ctxErr
+			return empty, ctxErr
 		}
-		return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+		return empty, agent.Wrap(agent.ErrSession, "history", err)
 	}
 	defer rows.Close()
 
@@ -339,26 +400,39 @@ LIMIT ?`
 	for rows.Next() {
 		row, scanErr := scanHistoryEventRow(rows)
 		if scanErr != nil {
-			return nil, false, false, agent.Wrap(agent.ErrSession, "history", scanErr)
+			return empty, agent.Wrap(agent.ErrSession, "history", scanErr)
 		}
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, false, false, ctxErr
+			return empty, ctxErr
 		}
-		return nil, false, false, agent.Wrap(agent.ErrSession, "history", err)
+		return empty, agent.Wrap(agent.ErrSession, "history", err)
 	}
 
+	var nextRow *historyEventRow
 	hasMoreInDir := len(out) > limit
 	if hasMoreInDir {
+		peek := out[limit]
+		nextRow = &peek
 		out = out[:limit]
 	}
-	if dir == agent.HistoryDirectionBefore {
-		slices.Reverse(out)
-		return out, hasMoreInDir, hasAnchor && len(out) > 0, nil
+	res := historyEventPage{
+		rows:             out,
+		sessionCreatedNs: sessionCreatedNs,
+		anchorRow:        anchorRow,
+		nextRow:          nextRow,
 	}
-	return out, hasAnchor && len(out) > 0, hasMoreInDir, nil
+	if dir == agent.HistoryDirectionBefore {
+		slices.Reverse(res.rows)
+		res.hasBefore = hasMoreInDir
+		res.hasAfter = hasAnchor && len(res.rows) > 0
+		return res, nil
+	}
+	res.hasBefore = hasAnchor && len(res.rows) > 0
+	res.hasAfter = hasMoreInDir
+	return res, nil
 }
 
 func scanHistoryEventRow(rows *sql.Rows) (historyEventRow, error) {
