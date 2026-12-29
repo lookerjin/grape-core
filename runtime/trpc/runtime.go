@@ -301,7 +301,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if opts.ArtifactService == nil && cfg.Artifacts.Enabled {
 		opts.ArtifactService = NewMemoryArtifactService()
 	}
-	dsn, err := paths.SQLiteFileURI(cfg.Session.Path, "_busy_timeout=5000&_foreign_keys=on")
+	dsn, err := paths.SQLiteFileURI(cfg.Session.Path, "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL")
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "sqlite uri", err)
 	}

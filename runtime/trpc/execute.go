@@ -88,10 +88,7 @@ func (e *commandExecutor) resolvedSandboxRoot() (string, error) {
 	if err := os.MkdirAll(e.sandboxRoot, 0o755); err != nil {
 		return "", err
 	}
-	if resolved, err := coding.Resolve(e.sandboxRoot); err == nil {
-		return resolved, nil
-	}
-	return e.sandboxRoot, nil
+	return coding.Resolve(e.sandboxRoot)
 }
 
 func (e *commandExecutor) probe(ctx context.Context) (sandbox.Capabilities, error) {

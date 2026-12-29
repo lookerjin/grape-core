@@ -2,15 +2,18 @@ package trpcruntime
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/coding"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
+	"github.com/lookerjin/grape-core/internal/paths"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -33,15 +36,88 @@ func TestSessionSQLiteURIAndDurabilityOptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var busyTimeout, foreignKeys int
-			if err := rt.nativeDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
-				rt.Close()
-				t.Fatalf("busy_timeout = %d, %v; want 5000", busyTimeout, err)
+			checkSessionPragmas := func(t *testing.T, db *sql.DB, label string) {
+				t.Helper()
+				var journalMode string
+				var synchronous, busyTimeout, foreignKeys int
+				if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil || !strings.EqualFold(journalMode, "wal") {
+					t.Fatalf("%s: journal_mode = %q, %v; want wal", label, journalMode, err)
+				}
+				if err := db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil || synchronous != 1 {
+					t.Fatalf("%s: synchronous = %d, %v; want 1 (NORMAL)", label, synchronous, err)
+				}
+				if err := db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
+					t.Fatalf("%s: busy_timeout = %d, %v; want 5000", label, busyTimeout, err)
+				}
+				if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+					t.Fatalf("%s: foreign_keys = %d, %v; want 1", label, foreignKeys, err)
+				}
 			}
-			if err := rt.nativeDB.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+			checkSessionPragmas(t, rt.nativeDB, "primary")
+
+			// Verify a separate connection opened with the same DSN gets per-connection
+			// PRAGMAs (busy_timeout, foreign_keys, journal_mode=WAL, synchronous=NORMAL)
+			// across multiple pooled connections.
+			dsn, err := paths.SQLiteFileURI(dbPath, "_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL")
+			if err != nil {
 				rt.Close()
-				t.Fatalf("foreign_keys = %d, %v; want 1", foreignKeys, err)
+				t.Fatal(err)
 			}
+			peerDB, err := sql.Open("sqlite3", dsn)
+			if err != nil {
+				rt.Close()
+				t.Fatal(err)
+			}
+			peerDB.SetMaxOpenConns(2)
+			c1, err := peerDB.Conn(t.Context())
+			if err != nil {
+				peerDB.Close()
+				rt.Close()
+				t.Fatal(err)
+			}
+			c2, err := peerDB.Conn(t.Context())
+			if err != nil {
+				c1.Close()
+				peerDB.Close()
+				rt.Close()
+				t.Fatal(err)
+			}
+			for i, conn := range []*sql.Conn{c1, c2} {
+				var jm string
+				var syncMode, bt, fk int
+				if err := conn.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&jm); err != nil || !strings.EqualFold(jm, "wal") {
+					c1.Close()
+					c2.Close()
+					peerDB.Close()
+					rt.Close()
+					t.Fatalf("conn[%d] journal_mode = %q, %v; want wal", i, jm, err)
+				}
+				if err := conn.QueryRowContext(t.Context(), "PRAGMA synchronous").Scan(&syncMode); err != nil || syncMode != 1 {
+					c1.Close()
+					c2.Close()
+					peerDB.Close()
+					rt.Close()
+					t.Fatalf("conn[%d] synchronous = %d, %v; want 1", i, syncMode, err)
+				}
+				if err := conn.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&bt); err != nil || bt != 5000 {
+					c1.Close()
+					c2.Close()
+					peerDB.Close()
+					rt.Close()
+					t.Fatalf("conn[%d] busy_timeout = %d, %v; want 5000", i, bt, err)
+				}
+				if err := conn.QueryRowContext(t.Context(), "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+					c1.Close()
+					c2.Close()
+					peerDB.Close()
+					rt.Close()
+					t.Fatalf("conn[%d] foreign_keys = %d, %v; want 1", i, fk, err)
+				}
+			}
+			_ = c1.Close()
+			_ = c2.Close()
+			_ = peerDB.Close()
+
 			h, err := rt.Start(t.Context(), agent.RunRequest{
 				UserID:    "u",
 				SessionID: "s-uri",
@@ -74,6 +150,7 @@ func TestSessionSQLiteURIAndDurabilityOptions(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
+			checkSessionPragmas(t, reopened.nativeDB, "reopened")
 			hist, err := reopened.SessionHistory(t.Context(), "u", "s-uri", 0)
 			if err != nil || len(hist) < 2 {
 				t.Fatalf("reopened history = %+v, %v", hist, err)
@@ -264,5 +341,102 @@ func TestRecoveryAndPreviewAcrossWorkspaceAliasAndSymlinkRetarget(t *testing.T) 
 		if _, _, err := rt.PreviewFile(ctx, "u", "s", baseRun, resolvedWS, badRel); err == nil {
 			t.Fatalf("PreviewFile accepted invalid path %q", badRel)
 		}
+	}
+}
+
+func TestSessionWALEventBurstReopenAndRecoveryConsistency(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	dataDir := t.TempDir()
+	target := filepath.Join(ws, "state.txt")
+	if err := os.WriteFile(target, []byte("initial\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := quietConfig(t)
+	cfg.Workspace.Root = ws
+	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+	limit := 60
+	cfg.Context.MaxLLMCalls = &limit
+	cfg.Context.MaxToolIterations = &limit
+
+	var steps atomic.Int32
+	mdl := mockmodel.New("wal-burst", func(ctx context.Context, r *model.Request) (*model.Response, error) {
+		msg := lastUserText(r)
+		if msg == "burst" {
+			n := steps.Add(1)
+			if n <= 20 {
+				return mockmodel.ToolCall("read_file", `{"file_name":"state.txt"}`), nil
+			}
+			return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("burst-done")}}}, nil
+		}
+		if msg == "mutate" && r.Messages[len(r.Messages)-1].Role == model.RoleUser {
+			return mockmodel.ToolCall("save_file", `{"file_name":"state.txt","contents":"updated\n","overwrite":true}`), nil
+		}
+		return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("ok")}}}, nil
+	})
+
+	rt, err := New(Options{
+		Config:          &cfg,
+		DataDir:         dataDir,
+		Model:           mdl,
+		TurnCheckpoints: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hBase, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "s-wal", Workspace: ws, Message: "burst"})
+	if err != nil {
+		rt.Close()
+		t.Fatal(err)
+	}
+	burstEvents := collect(t, hBase)
+	if hBase.Status().Status != "completed" || len(burstEvents) < 40 {
+		rt.Close()
+		t.Fatalf("burst run status=%+v events=%d", hBase.Status(), len(burstEvents))
+	}
+	baseRun := hBase.ID()
+
+	hMut, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "s-wal", Workspace: ws, Message: "mutate"})
+	if err != nil {
+		rt.Close()
+		t.Fatal(err)
+	}
+	collect(t, hMut)
+	if hMut.Status().Status != "completed" {
+		rt.Close()
+		t.Fatalf("mutate run status=%+v", hMut.Status())
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(Options{
+		Config:          &cfg,
+		DataDir:         dataDir,
+		Model:           mockmodel.New("wal-reopen", mockmodel.Echo),
+		TurnCheckpoints: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	hist, err := reopened.SessionHistory(ctx, "u", "s-wal", 0)
+	if err != nil || len(hist) < 40 {
+		t.Fatalf("reopened burst history len=%d err=%v", len(hist), err)
+	}
+	plan, err := reopened.PreviewFiles(ctx, "u", "s-wal", baseRun)
+	if err != nil || len(plan.Files) != 1 || plan.Files[0].Path != "state.txt" {
+		t.Fatalf("reopened PreviewFiles=%+v err=%v", plan, err)
+	}
+	rec, err := reopened.RestoreFiles(ctx, "u", "s-wal", baseRun, plan.Digest)
+	if err != nil || rec.Status != "completed" {
+		t.Fatalf("reopened RestoreFiles=%+v err=%v", rec, err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "initial\n" {
+		t.Fatalf("restored file = %q, %v", got, err)
 	}
 }

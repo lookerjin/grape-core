@@ -111,6 +111,28 @@ func TestManagedSandboxProbeFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("unresolvable_sandbox_root", func(t *testing.T) {
+		root := t.TempDir()
+		blocker := filepath.Join(root, "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.Sandbox.Mode = sandbox.ModeManaged
+		execer := newCommandExecutor(cfg, blocker, "", "", nil)
+		if _, err := execer.resolvedSandboxRoot(); err == nil {
+			t.Fatal("resolvedSandboxRoot succeeded on non-directory file")
+		}
+		dangling := filepath.Join(root, "dangling")
+		if err := os.Symlink(filepath.Join(root, "missing-target"), dangling); err == nil {
+			execerDangling := newCommandExecutor(cfg, dangling, "", "", nil)
+			if _, err := execerDangling.resolvedSandboxRoot(); err == nil {
+				t.Fatal("resolvedSandboxRoot succeeded on dangling symlink")
+			}
+		}
+	})
+
 	if runtime.GOOS == "windows" {
 		return
 	}
