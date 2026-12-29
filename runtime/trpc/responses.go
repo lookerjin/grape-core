@@ -11,6 +11,8 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/lookerjin/grape-core/agent"
@@ -19,6 +21,7 @@ import (
 	infra "github.com/lookerjin/grape-core/model"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 const initNativeSessions = `CREATE TABLE IF NOT EXISTS grape_native_sessions (
@@ -219,9 +222,16 @@ func (m *countingModel) generateResponses(ctx context.Context, request *model.Re
 			st.modelHTTPStatus.Store(0)
 		}
 	}
+	var chatGPTBindings map[string]string
+	hasRequest := request != nil
 	if m.chatGPT && request != nil {
 		if request.MaxTokens != nil || request.Temperature != nil || request.TopP != nil || request.ReasoningEffort != nil {
 			return nil, errors.New("selected generation settings are unsupported for ChatGPT plan usage")
+		}
+		var err error
+		chatGPTBindings, err = chatGPTToolBindings(request)
+		if err != nil {
+			return nil, err
 		}
 		copy := *request
 		copy.Stream = true
@@ -242,7 +252,7 @@ func (m *countingModel) generateResponses(ctx context.Context, request *model.Re
 			if response == nil {
 				continue
 			}
-			clean := m.safeResponsesResult(ctx, request, response)
+			clean := m.safeResponsesResult(ctx, chatGPTBindings, hasRequest, response)
 			if clean.Error == nil {
 				meta.observeRaw(clean)
 			}
@@ -259,7 +269,7 @@ func (m *countingModel) generateResponses(ctx context.Context, request *model.Re
 	return out, nil
 }
 
-func (m *countingModel) safeResponsesResult(ctx context.Context, request *model.Request, response *model.Response) *model.Response {
+func (m *countingModel) safeResponsesResult(ctx context.Context, chatGPTBindings map[string]string, hasRequest bool, response *model.Response) *model.Response {
 	st := stateFrom(ctx)
 	if response.Error != nil {
 		failed := responsesFailure("Responses request failed or did not complete")
@@ -283,13 +293,17 @@ func (m *countingModel) safeResponsesResult(ctx context.Context, request *model.
 		}
 		return failed
 	}
-	for _, choice := range response.Choices {
+	for i := range response.Choices {
+		choice := &response.Choices[i]
 		if st != nil {
 			for _, value := range []string{choice.Message.Content, choice.Message.ReasoningContent, choice.Delta.Content, choice.Delta.ReasoningContent} {
 				if redact.Text(value, st.secrets) != value {
 					return responsesFailure("Responses output contains a protected value")
 				}
 			}
+		}
+		if m.chatGPT && len(choice.Delta.ToolCalls) != 0 {
+			return responsesFailure("ChatGPT returned a tool call without native history")
 		}
 		record := choice.Message.ProviderData
 		if record == nil {
@@ -305,8 +319,12 @@ func (m *countingModel) safeResponsesResult(ctx context.Context, request *model.
 				}
 			}
 		}
-		if m.chatGPT && !chatGPTCallsAllowed(record, request) {
-			return responsesFailure("ChatGPT returned a function outside the allowed namespace")
+		if m.chatGPT {
+			resolved, err := resolveChatGPTToolCalls(record, choice.Message.ToolCalls, chatGPTBindings, hasRequest)
+			if err != nil {
+				return responsesFailure(err.Error())
+			}
+			choice.Message.ToolCalls = resolved
 		}
 	}
 	return response
@@ -316,22 +334,96 @@ func responsesFailure(message string) *model.Response {
 	return &model.Response{Object: model.ObjectTypeError, Done: true, Error: &model.ResponseError{Type: model.ErrorTypeAPIError, Message: message}}
 }
 
-func chatGPTCallsAllowed(record *model.ProviderData, request *model.Request) bool {
+// chatGPTToolBindings builds the exact wire-name -> registered-key map for the
+// tools wrapped into infra.ChatGPTToolNamespace by model/chatgpt_transport.go.
+// In pinned sdkv3/responses@v1.13.0, planTools only populates toolPlan.functions
+// when tool search is active (emitting tool_search/defer_loading for namespaces,
+// which ChatGPT does not support); plainToolPlan leaves plan.functions empty so
+// namespaced calls project to "<namespace>.<name>".
+func chatGPTToolBindings(request *model.Request) (map[string]string, error) {
+	if request == nil {
+		return nil, errors.New("missing request for ChatGPT tool resolution")
+	}
+	if len(request.Tools) == 0 {
+		return nil, nil
+	}
+	bindings := make(map[string]string, len(request.Tools))
+	for key, item := range request.Tools {
+		decl := responsesToolDeclaration(item)
+		if decl == nil {
+			continue
+		}
+		if decl.Name == "" {
+			return nil, errors.New("ChatGPT tool declaration has an empty name")
+		}
+		if other, exists := bindings[decl.Name]; exists && other != key {
+			return nil, errors.New("duplicate ChatGPT tool declaration name")
+		}
+		bindings[decl.Name] = key
+	}
+	return bindings, nil
+}
+
+func responsesToolDeclaration(t tool.Tool) *tool.Declaration {
+	if t == nil {
+		return nil
+	}
+	v := reflect.ValueOf(t)
+	if !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return nil
+	}
+	return t.Declaration()
+}
+
+func resolveChatGPTToolCalls(record *model.ProviderData, calls []model.ToolCall, bindings map[string]string, hasRequest bool) ([]model.ToolCall, error) {
+	if record == nil {
+		if len(calls) != 0 {
+			return nil, errors.New("ChatGPT returned a tool call without native history")
+		}
+		return calls, nil
+	}
 	var items []struct {
 		Type      string `json:"type"`
+		CallID    string `json:"call_id"`
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
 	}
-	if json.Unmarshal(record.Payload, &items) != nil {
-		return false
+	if json.Unmarshal(record.Payload, &items) != nil || items == nil {
+		return nil, errors.New("invalid ChatGPT native history payload")
 	}
+	var resolved []model.ToolCall
+	callIdx := 0
 	for _, item := range items {
 		if item.Type != "function_call" {
 			continue
 		}
-		if item.Namespace != infra.ChatGPTToolNamespace || request == nil || request.Tools[item.Name] == nil {
-			return false
+		if !hasRequest {
+			return nil, errors.New("missing request for ChatGPT tool resolution")
 		}
+		if item.Namespace != infra.ChatGPTToolNamespace {
+			return nil, errors.New("ChatGPT returned a function outside the allowed namespace")
+		}
+		if item.CallID == "" || item.Name == "" {
+			return nil, errors.New("ChatGPT returned an invalid function call")
+		}
+		key, ok := bindings[item.Name]
+		if !ok {
+			return nil, errors.New("ChatGPT returned an unregistered function")
+		}
+		if callIdx >= len(calls) || calls[callIdx].ID != item.CallID {
+			return nil, errors.New("ChatGPT function call does not match projected tool calls")
+		}
+		if resolved == nil {
+			resolved = slices.Clone(calls)
+		}
+		resolved[callIdx].Function.Name = key
+		callIdx++
 	}
-	return true
+	if callIdx != len(calls) {
+		return nil, errors.New("ChatGPT projected tool calls do not match native history")
+	}
+	if resolved != nil {
+		return resolved, nil
+	}
+	return calls, nil
 }
