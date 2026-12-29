@@ -51,7 +51,8 @@ type RunRequest struct {
 //
 // A consumer that reads Events until it closes sees exactly one terminal
 // event. Close, or the hold and idle deadlines, may close Events without
-// that event. Status reports execution and stream delivery separately. Cancel
+// that event. Status reports execution and stream delivery separately. Wait
+// blocks until execution produces a terminal RunStatus or ctx is done. Cancel
 // aborts the run. The context passed to Runtime.Start bounds the run.
 // Implementations must not detach the run onto context.Background.
 type RunHandle interface {
@@ -60,6 +61,13 @@ type RunHandle interface {
 	// Status reports the run result. It is pending until the run stops.
 	// Close can leave status pending with delivery abandoned until the runner stops.
 	Status() RunStatus
+	// Wait blocks until execution produces a terminal RunStatus or ctx is done.
+	// Run failure and cancellation are reported in RunStatus with a nil error;
+	// a non-nil error comes only from ctx and does not affect the run or other
+	// waiters. Already-settled handles return immediately. Wait does not
+	// guarantee that Events has delivered the terminal event or that all
+	// runtime resources have been released.
+	Wait(ctx context.Context) (RunStatus, error)
 	Cancel() error
 	// Close releases the event pump. It is safe to call more than once.
 	Close() error

@@ -1739,6 +1739,27 @@ func (h *runHandle) Status() agent.RunStatus {
 	return h.result
 }
 
+func (h *runHandle) Wait(ctx context.Context) (agent.RunStatus, error) {
+	if h == nil {
+		return agent.RunStatus{}, nil
+	}
+	if status := h.Status(); status.Status != agent.StatusPending {
+		return status, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.RunStatus{}, err
+	}
+	select {
+	case <-h.resultDone:
+		return h.Status(), nil
+	case <-ctx.Done():
+		return agent.RunStatus{}, ctx.Err()
+	}
+}
+
 // Close unblocks the event pump and drops events still buffered.
 // A live consumer should read Events until the terminal event. Close is
 // for an abandoned handle. The pump also exits after the run finishes
