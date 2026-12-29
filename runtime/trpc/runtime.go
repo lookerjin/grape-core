@@ -139,6 +139,9 @@ type Options struct {
 	// NestedReads are agent/tool pairs a nested caller may run as read.
 	// Privilege comes from this list, not from the tool's name or description.
 	NestedReads []NestedRead
+	// UsageRetention optionally bounds how long persisted usage ledger records
+	// are kept. Zero retains records until explicitly pruned or deleted.
+	UsageRetention time.Duration
 }
 
 // Runtime is a tRPC-backed agent.Runtime.
@@ -149,6 +152,8 @@ type Runtime struct {
 	mcpOp               sync.Mutex
 	mcpMu               sync.RWMutex
 	secretMu            sync.RWMutex
+	usageWriteMu        sync.Mutex
+	usageWriteErr       error
 	mcpVersion          uint64
 	lifetime            context.Context
 	cancelLifetime      context.CancelFunc
@@ -236,6 +241,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	cfg := config.Default()
 	if opts.Config != nil {
 		cfg = config.Normalize(*opts.Config)
+	}
+	if opts.UsageRetention < 0 {
+		return nil, agent.Invalid("usage_retention", errors.New("must be non-negative"))
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -349,6 +357,14 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	rt.sessions = &originSessionService{Service: sessions}
 	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs+";"+initSessionSummaryGuard); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
+	}
+	if _, err := db.ExecContext(startup, initUsageLedgerStmt); err != nil {
+		return nil, agent.Wrap(agent.ErrUsageStorage, "init usage ledger", err)
+	}
+	if opts.UsageRetention > 0 {
+		if _, err := rt.pruneUsageDB(startup, time.Now().UTC().Add(-opts.UsageRetention)); err != nil {
+			return nil, err
+		}
 	}
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
 	if opts.TurnCheckpoints {

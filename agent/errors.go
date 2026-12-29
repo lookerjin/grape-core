@@ -16,6 +16,8 @@ var (
 	ErrSessionNotFound       = errors.New("session not found")
 	ErrHistoryAnchorNotFound = errors.New("history anchor not found")
 	ErrSummaryNotConfigured  = errors.New("session summary not configured")
+	ErrUsageStorage          = errors.New("usage storage error")
+	ErrUsageCursorExpired    = errors.New("usage cursor expired")
 	ErrShutdownIncomplete    = errors.New("runtime shutdown is still in progress")
 	ErrPlugin                = errors.New("plugin error")
 )
