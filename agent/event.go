@@ -165,9 +165,13 @@ type ErrorPayload struct {
 }
 
 // PermissionPayload is the body of a permission_request event.
+// It intentionally omits FileChangePreview bodies so preview contents do not
+// enter ordinary event streams or diagnostic journals.
 type PermissionPayload struct {
 	AgentID      string `json:"agent_id,omitempty"`
 	InvocationID string `json:"invocation_id,omitempty"`
+	ToolName     string `json:"tool_name,omitempty"`
+	ToolCallID   string `json:"tool_call_id,omitempty"`
 	ID           string `json:"id"`
 	Kind         string `json:"kind"`
 	Detail       string `json:"detail,omitempty"`

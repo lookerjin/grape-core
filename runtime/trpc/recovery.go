@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/agent"
@@ -25,71 +22,30 @@ CREATE TRIGGER IF NOT EXISTS grape_forget_deleted AFTER UPDATE OF deleted_at ON 
 DELETE FROM grape_file_changes WHERE state_id=NEW.id;DELETE FROM grape_turns WHERE state_id=NEW.id;DELETE FROM grape_recoveries WHERE state_id=NEW.id;END`
 
 func (rt *Runtime) saveTracked(ctx context.Context, d *coding.Directory, in saveIn) error {
-	if rt.turnDB == nil {
-		return d.Save(in.FileName, in.Contents, in.Overwrite)
-	}
-	return rt.trackWrite(ctx, d, in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
-		if i.Exists && !in.Overwrite {
-			return i, errors.New("file exists")
-		}
-		if !utf8.ValidString(in.Contents) {
-			return i, errors.New("invalid UTF-8")
-		}
-		if !i.Exists {
-			i.Mode = 0644
-		}
-		i.Exists = true
-		i.Data = []byte(in.Contents)
-		return i, nil
-	})
-}
-func (rt *Runtime) replaceTracked(ctx context.Context, d *coding.Directory, in replaceIn) error {
-	if rt.turnDB == nil {
-		return d.Replace(in.FileName, in.OldString, in.NewString, in.NumReplacements)
-	}
-	return rt.trackWrite(ctx, d, in.FileName, func(i coding.FileImage) (coding.FileImage, error) {
-		if !i.Exists || !utf8.Valid(i.Data) || in.OldString == "" || !strings.Contains(string(i.Data), in.OldString) {
-			return i, errors.New("no matching UTF-8 content")
-		}
-		n := in.NumReplacements
-		if n <= 0 {
-			n = 1
-		}
-		i.Data = []byte(strings.Replace(string(i.Data), in.OldString, in.NewString, n))
-		return i, nil
+	return rt.applyManagedWrite(ctx, d, "save_file", &in, nil, func() (coding.FileChange, error) {
+		return d.PlanSave(in.FileName, in.Contents, in.Overwrite)
 	})
 }
 
-func (rt *Runtime) trackWrite(ctx context.Context, d *coding.Directory, path string, change func(coding.FileImage) (coding.FileImage, error)) error {
+func (rt *Runtime) replaceTracked(ctx context.Context, d *coding.Directory, in replaceIn) error {
+	return rt.applyManagedWrite(ctx, d, "replace_content", nil, &in, func() (coding.FileChange, error) {
+		return d.PlanReplace(in.FileName, in.OldString, in.NewString, in.NumReplacements)
+	})
+}
+
+func (rt *Runtime) commitTrackedWrite(ctx context.Context, d *coding.Directory, change coding.FileChange, expectedBefore string) error {
 	st := stateFrom(ctx)
 	if st == nil {
 		return errors.New("missing run scope")
 	}
-	path = filepath.Clean(path)
-	before, err := d.Image(path)
-	if errors.Is(err, coding.ErrImageTooLarge) {
-		return agent.Wrap(agent.ErrCheckpointLimit, "file", err)
-	}
+	raw, err := json.Marshal(change.Before)
 	if err != nil {
 		return err
 	}
-	after, err := change(before)
-	if err != nil {
-		return err
-	}
-	if len(after.Data) > coding.MaxImageBytes {
-		return agent.Wrap(agent.ErrCheckpointLimit, "file", coding.ErrImageTooLarge)
-	}
-	expected := after.Digest()
-	if before.Digest() == expected {
-		return nil
-	}
-	raw, err := json.Marshal(before)
-	if err != nil {
-		return err
-	}
+	expected := change.After.Digest()
 	res, err := rt.turnDB.ExecContext(ctx, `INSERT INTO grape_file_changes(state_id,run,root,path,before,expected,status)
-	SELECT id,?,?,?,?,?,'pending' FROM session_states s WHERE `+sessionScope+` AND COALESCE((SELECT SUM(length(before)) FROM grape_file_changes WHERE state_id=s.id),0)+?<=33554432`, st.runID, d.Path(), path, raw, expected, rt.appName, st.user, st.session, len(raw))
+	SELECT id,?,?,?,?,?,'pending' FROM session_states s WHERE `+sessionScope+` AND COALESCE((SELECT SUM(length(before)) FROM grape_file_changes WHERE state_id=s.id),0)+?<=33554432`,
+		st.runID, d.Path(), change.Path, raw, expected, rt.appName, st.user, st.session, len(raw))
 	if err != nil {
 		return err
 	}
@@ -100,7 +56,7 @@ func (rt *Runtime) trackWrite(ctx context.Context, d *coding.Directory, path str
 	if err != nil {
 		return err
 	}
-	err = d.ReplaceImage(path, before.Digest(), after)
+	err = d.ReplaceImage(change.Path, expectedBefore, change.After)
 	status := "applied"
 	if err != nil {
 		status = "failed"
