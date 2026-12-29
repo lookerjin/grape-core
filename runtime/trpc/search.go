@@ -28,6 +28,7 @@ const (
 	defaultSessionSearchLimit = 20
 	maxSessionSearchTerms     = 32
 	searchSyncBatchSize       = 256
+	appendSearchSyncBatchSize = 64
 )
 
 const initHistorySearch = `
@@ -40,7 +41,10 @@ CREATE TABLE IF NOT EXISTS grape_history_search_meta (
 	app_name TEXT PRIMARY KEY,
 	version INTEGER NOT NULL,
 	watermark INTEGER NOT NULL DEFAULT 0
-);`
+);
+CREATE INDEX IF NOT EXISTS idx_grape_history_search_events
+	ON session_events(app_name, id)
+	WHERE deleted_at IS NULL;`
 
 var _ agent.SessionSearcher = (*Runtime)(nil)
 
@@ -133,9 +137,21 @@ func (rt *Runtime) indexAppendedEvent(c *session.AppendEventContext, next func()
 	if err := next(); err != nil {
 		return err
 	}
-	// Best-effort synchronous write-through after session_events commit.
-	// If interrupted, watermark remains unchanged and SearchSessions catches up.
-	_ = rt.syncHistorySearchIndex(context.WithoutCancel(c.Context))
+	ctx := c.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	// Best-effort bounded write-through after session_events commit: process at
+	// most one small batch under the caller's context. Cancellation or indexing
+	// errors never fail the already-committed event; watermark stays unchanged
+	// and SearchSessions catches up remaining rows in the query context.
+	// Note: bounding row count bounds batches/transactions per append, not
+	// absolute wall-clock latency when individual event blobs are large or
+	// another connection holds the SQLite write lock.
+	_, _ = rt.syncHistorySearchBatch(ctx, rt.secretSnapshot(), appendSearchSyncBatchSize)
 	return nil
 }
 
@@ -145,7 +161,7 @@ func (rt *Runtime) syncHistorySearchIndex(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		more, err := rt.syncHistorySearchBatch(ctx, secrets)
+		more, err := rt.syncHistorySearchBatch(ctx, secrets, searchSyncBatchSize)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -158,15 +174,62 @@ func (rt *Runtime) syncHistorySearchIndex(ctx context.Context) error {
 	}
 }
 
-func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string) (bool, error) {
-	tx, err := rt.nativeDB.BeginTx(ctx, nil)
+func (rt *Runtime) hasPendingHistorySearchRows(ctx context.Context) (bool, error) {
+	var hasPending int
+	err := rt.nativeDB.QueryRowContext(
+		ctx,
+		`SELECT EXISTS(
+			SELECT 1
+			FROM session_events
+			WHERE app_name = ?
+			  AND deleted_at IS NULL
+			  AND id > COALESCE(
+				(SELECT watermark FROM grape_history_search_meta WHERE app_name = ? AND version = ?),
+				0
+			  )
+		)`,
+		rt.appName, rt.appName, historySearchIndexVersion,
+	).Scan(&hasPending)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	return hasPending != 0, nil
+}
+
+func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string, limit int) (bool, error) {
+	if limit <= 0 {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Fast read-only probe so up-to-date searches acquire no SQLite write lock.
+	hasPending, err := rt.hasPendingHistorySearchRows(ctx)
+	if err != nil || !hasPending {
+		return false, err
+	}
+
+	// Use BEGIN IMMEDIATE on a dedicated connection so concurrent multi-runtime
+	// writers/searchers serialize via SQLite busy_timeout rather than failing
+	// immediately with SQLITE_BUSY_SNAPSHOT when upgrading a DEFERRED read tx.
+	conn, err := rt.nativeDB.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
 
 	var watermark int64
-	err = tx.QueryRowContext(
+	err = conn.QueryRowContext(
 		ctx,
 		`SELECT watermark FROM grape_history_search_meta WHERE app_name = ? AND version = ?`,
 		rt.appName, historySearchIndexVersion,
@@ -175,15 +238,14 @@ func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string)
 		return false, err
 	}
 
-	rows, err := tx.QueryContext(
+	rows, err := conn.QueryContext(
 		ctx,
-		`SELECT id, app_name, user_id, deleted_at,
-			CASE WHEN app_name = ? AND deleted_at IS NULL THEN event ELSE NULL END
+		`SELECT id, user_id, event
 		FROM session_events
-		WHERE id > ?
+		WHERE app_name = ? AND id > ? AND deleted_at IS NULL
 		ORDER BY id ASC
 		LIMIT ?`,
-		rt.appName, watermark, searchSyncBatchSize,
+		rt.appName, watermark, limit,
 	)
 	if err != nil {
 		return false, err
@@ -191,22 +253,16 @@ func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string)
 
 	type pendingRow struct {
 		id         int64
-		appName    string
 		userID     string
-		deleted    bool
 		eventBytes []byte
 	}
 	var batch []pendingRow
 	for rows.Next() {
-		var (
-			r         pendingRow
-			deletedAt sql.NullInt64
-		)
-		if err := rows.Scan(&r.id, &r.appName, &r.userID, &deletedAt, &r.eventBytes); err != nil {
+		var r pendingRow
+		if err := rows.Scan(&r.id, &r.userID, &r.eventBytes); err != nil {
 			rows.Close()
 			return false, err
 		}
-		r.deleted = deletedAt.Valid
 		batch = append(batch, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -220,16 +276,22 @@ func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string)
 	}
 
 	for _, r := range batch {
-		if r.appName != rt.appName || r.deleted || len(r.eventBytes) == 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if len(r.eventBytes) == 0 {
 			continue
 		}
-		if err := indexEventRowTx(ctx, tx, r.id, rt.appName, r.userID, r.eventBytes, secrets); err != nil {
+		if err := indexEventRow(ctx, conn, r.id, rt.appName, r.userID, r.eventBytes, secrets); err != nil {
 			return false, err
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	lastID := batch[len(batch)-1].id
-	if _, err := tx.ExecContext(
+	if _, err := conn.ExecContext(
 		ctx,
 		`INSERT INTO grape_history_search_meta(app_name, version, watermark)
 		VALUES (?, ?, ?)
@@ -240,10 +302,11 @@ func (rt *Runtime) syncHistorySearchBatch(ctx context.Context, secrets []string)
 	); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return false, err
 	}
-	return len(batch) == searchSyncBatchSize, nil
+	committed = true
+	return len(batch) == limit, nil
 }
 
 // indexSessionEventsTx indexes all active events of one session inside an
@@ -279,14 +342,18 @@ func (rt *Runtime) indexSessionEventsTx(ctx context.Context, tx *sql.Tx, userID,
 
 	secrets := rt.secretSnapshot()
 	for _, r := range copied {
-		if err := indexEventRowTx(ctx, tx, r.id, rt.appName, userID, r.eventBytes, secrets); err != nil {
+		if err := indexEventRow(ctx, tx, r.id, rt.appName, userID, r.eventBytes, secrets); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func indexEventRowTx(ctx context.Context, tx *sql.Tx, rowID int64, appName, userID string, eventBytes []byte, secrets []string) error {
+type sqlExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func indexEventRow(ctx context.Context, exec sqlExecer, rowID int64, appName, userID string, eventBytes []byte, secrets []string) error {
 	var evt event.Event
 	if err := json.Unmarshal(eventBytes, &evt); err != nil {
 		return nil
@@ -306,7 +373,7 @@ func indexEventRowTx(ctx context.Context, tx *sql.Tx, rowID int64, appName, user
 	if body == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(
+	_, err := exec.ExecContext(
 		ctx,
 		`INSERT OR REPLACE INTO grape_history_search_fts(docid, scope, body) VALUES (?, ?, ?)`,
 		rowID, searchScopeToken(appName, userID), body,
