@@ -303,6 +303,61 @@ func (h *TaskHost) LookupInputForUserContext(ctx context.Context, user, id strin
 	return h.lookupInput(ctx, user, id)
 }
 
+type verifiedTaskInput struct {
+	record      taskInputRecord
+	rawText     string
+	infos       []agent.AttachmentInfo
+	attachments []agent.Attachment
+}
+
+func (h *TaskHost) verifyTaskInputEvent(ctx context.Context, record taskRecord) (verifiedTaskInput, error) {
+	var empty verifiedTaskInput
+	rec, foundRecord, err := h.loadTaskInputRecord(ctx, record.UserID, record.ID)
+	if err != nil {
+		return empty, err
+	}
+	if !foundRecord {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("original input was not recorded for this task"))
+	}
+	if rec.SessionID != record.SessionID {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task session mismatch"))
+	}
+	if !rec.Persisted || rec.InputEventID == "" || rec.RunID == "" {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task input was not persisted before failure"))
+	}
+	if (record.RunID != "" && record.RunID != rec.RunID) || (record.InputEventID != "" && record.InputEventID != rec.InputEventID) {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task input anchor does not match task record"))
+	}
+	evt, foundEvent, err := h.rt.readUserEvent(ctx, record.UserID, record.SessionID, rec.InputEventID)
+	if err != nil {
+		return empty, agent.Wrap(agent.ErrSession, "task input", err)
+	}
+	if !foundEvent {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("persisted input event is missing, deleted, or rewound"))
+	}
+	if evt.ID != rec.InputEventID || evt.RequestID != rec.RunID || evt.Author != "user" || evt.Response == nil || evt.IsPartial || len(evt.Choices) == 0 {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("anchored session event does not match task run"))
+	}
+	msg := evt.Choices[0].Message
+	if msg.Role != model.RoleUser {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("anchored session event is not a user message"))
+	}
+	rawText := rawMessageText(msg)
+	if sha256Hex([]byte(rawText)) != rec.MessageSHA256 {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("persisted input text no longer matches recorded digest"))
+	}
+	infos, attachments, err := verifyTaskAttachmentsWithData(rec.InputEventID, msg, rec.AttachmentsJSON)
+	if err != nil {
+		return empty, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", err)
+	}
+	return verifiedTaskInput{
+		record:      rec,
+		rawText:     rawText,
+		infos:       infos,
+		attachments: attachments,
+	}, nil
+}
+
 func (h *TaskHost) lookupInput(ctx context.Context, user, id string) (agent.TaskInput, bool, error) {
 	var empty agent.TaskInput
 	tasks, err := h.readRecords(ctx)
@@ -318,45 +373,12 @@ func (h *TaskHost) lookupInput(ctx context.Context, user, id string) (agent.Task
 		return empty, true, err
 	}
 	defer done()
-	rec, foundRecord, err := h.loadTaskInputRecord(ctx, record.UserID, record.ID)
+	verified, err := h.verifyTaskInputEvent(ctx, record)
 	if err != nil {
 		return empty, true, err
 	}
-	if !foundRecord {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("original input was not recorded for this task"))
-	}
-	if rec.SessionID != record.SessionID {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task session mismatch"))
-	}
-	if !rec.Persisted || rec.InputEventID == "" || rec.RunID == "" {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task input was not persisted before failure"))
-	}
-	if (record.RunID != "" && record.RunID != rec.RunID) || (record.InputEventID != "" && record.InputEventID != rec.InputEventID) {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("task input anchor does not match task record"))
-	}
-	evt, foundEvent, err := h.rt.readUserEvent(ctx, record.UserID, record.SessionID, rec.InputEventID)
-	if err != nil {
-		return empty, true, agent.Wrap(agent.ErrSession, "task input", err)
-	}
-	if !foundEvent {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("persisted input event is missing, deleted, or rewound"))
-	}
-	if evt.ID != rec.InputEventID || evt.RequestID != rec.RunID || evt.Author != "user" || evt.Response == nil || evt.IsPartial || len(evt.Choices) == 0 {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("anchored session event does not match task run"))
-	}
-	msg := evt.Choices[0].Message
-	if msg.Role != model.RoleUser {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("anchored session event is not a user message"))
-	}
-	rawText := rawMessageText(msg)
-	if sha256Hex([]byte(rawText)) != rec.MessageSHA256 {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("persisted input text no longer matches recorded digest"))
-	}
-	attachments, err := verifyTaskAttachments(rec.InputEventID, msg, rec.AttachmentsJSON)
-	if err != nil {
-		return empty, true, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", err)
-	}
-	if err := h.verifyInputConnectionScope(ctx, record.UserID, rec, attachments); err != nil {
+	rec := verified.record
+	if _, err := h.verifyInputConnectionScope(ctx, record.UserID, rec, verified.infos, false); err != nil {
 		return empty, true, err
 	}
 	out := agent.TaskInput{
@@ -367,8 +389,8 @@ func (h *TaskHost) lookupInput(ctx context.Context, user, id string) (agent.Task
 		UserID:          record.UserID,
 		SessionID:       record.SessionID,
 		Workspace:       rec.Workspace,
-		Message:         rawText,
-		Attachments:     attachments,
+		Message:         verified.rawText,
+		Attachments:     verified.infos,
 		Mode:            rec.Mode,
 		AgentID:         rec.AgentID,
 		ModelName:       rec.ModelName,
@@ -429,11 +451,11 @@ func (h *TaskHost) loadTaskInputRecord(ctx context.Context, user, taskID string)
 	return rec, true, nil
 }
 
-func verifyTaskAttachments(eventID string, msg model.Message, manifestJSON string) ([]agent.AttachmentInfo, error) {
+func verifyTaskAttachmentsWithData(eventID string, msg model.Message, manifestJSON string) ([]agent.AttachmentInfo, []agent.Attachment, error) {
 	var manifest []taskAttachmentRecord
 	if manifestJSON != "" {
 		if err := json.Unmarshal([]byte(manifestJSON), &manifest); err != nil {
-			return nil, fmt.Errorf("invalid attachment manifest: %w", err)
+			return nil, nil, fmt.Errorf("invalid attachment manifest: %w", err)
 		}
 	}
 	actualCount := 0
@@ -443,39 +465,42 @@ func verifyTaskAttachments(eventID string, msg model.Message, manifestJSON strin
 		}
 	}
 	if actualCount != len(manifest) {
-		return nil, fmt.Errorf("attachment count mismatch: expected %d, found %d", len(manifest), actualCount)
+		return nil, nil, fmt.Errorf("attachment count mismatch: expected %d, found %d", len(manifest), actualCount)
 	}
 	if len(manifest) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	out := make([]agent.AttachmentInfo, 0, len(manifest))
+	infos := make([]agent.AttachmentInfo, 0, len(manifest))
+	attachments := make([]agent.Attachment, 0, len(manifest))
 	for _, expected := range manifest {
 		if expected.Ref.EventID != eventID || expected.Ref.Choice != 0 || expected.Ref.Part < 0 || expected.Ref.Part >= len(msg.ContentParts) {
-			return nil, errors.New("attachment reference out of range")
+			return nil, nil, errors.New("attachment reference out of range")
 		}
 		actual, ok := attachmentPart(msg.ContentParts[expected.Ref.Part])
 		if !ok {
-			return nil, errors.New("attachment part missing from persisted event")
+			return nil, nil, errors.New("attachment part missing from persisted event")
 		}
 		if actual.Kind != expected.Kind || actual.Name != expected.Name || actual.MIME != expected.MIME ||
 			len(actual.Data) != expected.Size || actual.ConnectionID != expected.ConnectionID || actual.FileID != expected.FileID {
-			return nil, errors.New("persisted attachment metadata does not match recorded input")
+			return nil, nil, errors.New("persisted attachment metadata does not match recorded input")
 		}
 		if expected.FileID != "" {
 			if len(actual.Data) != 0 || !fileIDPattern.MatchString(actual.FileID) {
-				return nil, errors.New("invalid provider file reference")
+				return nil, nil, errors.New("invalid provider file reference")
 			}
 		} else {
 			if len(actual.Data) == 0 || sha256Hex(actual.Data) != expected.DataSHA256 {
-				return nil, errors.New("persisted inline attachment bytes failed digest verification")
+				return nil, nil, errors.New("persisted inline attachment bytes failed digest verification")
 			}
 		}
-		out = append(out, expected.AttachmentInfo)
+		actual.Data = bytes.Clone(actual.Data)
+		infos = append(infos, expected.AttachmentInfo)
+		attachments = append(attachments, actual)
 	}
-	return out, nil
+	return infos, attachments, nil
 }
 
-func (h *TaskHost) verifyInputConnectionScope(ctx context.Context, user string, rec taskInputRecord, attachments []agent.AttachmentInfo) error {
+func (h *TaskHost) verifyInputConnectionScope(ctx context.Context, user string, rec taskInputRecord, attachments []agent.AttachmentInfo, requireProviderFingerprint bool) (*infra.Connection, error) {
 	hasConnAttachment := false
 	hasFileIDAttachment := false
 	for _, att := range attachments {
@@ -488,17 +513,17 @@ func (h *TaskHost) verifyInputConnectionScope(ctx context.Context, user string, 
 	}
 	if rec.ModelConnectionID != "" || hasConnAttachment {
 		if h.rt.registry == nil {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection scope unavailable without model registry: %w", infra.ErrNotConfigured))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection scope unavailable without model registry: %w", infra.ErrNotConfigured))
 		}
 		if h.rt.registry.Scope() != (infra.Scope{App: h.rt.appName, User: user}) {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection belongs to another scope: %w", agent.ErrPermissionDenied))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection belongs to another scope: %w", agent.ErrPermissionDenied))
 		}
 		if rec.ModelConnectionID == "" {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
 		}
 		conns, err := h.rt.registry.List(ctx)
 		if err != nil {
-			return agent.Wrap(agent.ErrSession, "task input connection scope", err)
+			return nil, agent.Wrap(agent.ErrSession, "task input connection scope", err)
 		}
 		var matched *infra.Connection
 		for i := range conns {
@@ -508,29 +533,32 @@ func (h *TaskHost) verifyInputConnectionScope(ctx context.Context, user string, 
 			}
 		}
 		if matched == nil {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection no longer exists in scope: %w", infra.ErrNotConfigured))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection no longer exists in scope: %w", infra.ErrNotConfigured))
 		}
 		if matched.Disabled {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection is disabled: %w", infra.ErrNotConfigured))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection is disabled: %w", infra.ErrNotConfigured))
 		}
 		if matched.UsesChatGPTPlan() || (matched.Method == "oauth" && !matched.AllowBackground) {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection is not authorized for background tasks: %w", agent.ErrPermissionDenied))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection is not authorized for background tasks: %w", agent.ErrPermissionDenied))
+		}
+		if requireProviderFingerprint && (rec.ProviderID == "" || rec.ProviderEndpoint == "" || rec.ProviderProtocol == "") {
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", errors.New("recorded model connection provider fingerprint is missing"))
 		}
 		if rec.ProviderID != "" && (matched.Provider.ID != rec.ProviderID || matched.Provider.Endpoint != rec.ProviderEndpoint || string(matched.Provider.Protocol) != rec.ProviderProtocol) {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection provider changed: %w", infra.ErrNotConfigured))
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("model connection provider changed: %w", infra.ErrNotConfigured))
 		}
 		for _, att := range attachments {
 			if att.FileID != "" && att.ConnectionID != rec.ModelConnectionID {
-				return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
+				return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
 			}
 		}
-		return nil
+		return matched, nil
 	}
 	if h.rt.registry != nil {
 		if hasFileIDAttachment {
-			return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
+			return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", infra.ErrAttachmentScope)
 		}
-		return agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("task input has no registry connection for active runtime: %w", infra.ErrNotConfigured))
+		return nil, agent.Wrap(agent.ErrTaskInputUnavailable, "task input", fmt.Errorf("task input has no registry connection for active runtime: %w", infra.ErrNotConfigured))
 	}
-	return nil
+	return nil, nil
 }

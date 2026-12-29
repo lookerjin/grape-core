@@ -103,8 +103,9 @@ func (h *TaskHost) list(ctx context.Context, user string) ([]agent.Task, error) 
 
 type taskRecord struct {
 	agent.Task
-	Owner      string `json:"owner,omitempty"`
-	Unassigned bool   `json:"legacy_unassigned,omitzero"`
+	Owner            string `json:"owner,omitempty"`
+	Unassigned       bool   `json:"legacy_unassigned,omitzero"`
+	RetryFingerprint string `json:"retry_fingerprint,omitempty"`
 }
 
 func (h *TaskHost) inScope(record taskRecord, user string) bool {
@@ -152,65 +153,72 @@ func (h *TaskHost) migrateLegacy(ctx context.Context, task *taskRecord) error {
 func (h *TaskHost) readRecords(ctx context.Context) (records map[string]taskRecord, err error) {
 	err = h.indexTransaction(ctx, func() error {
 		var err error
-		records, err = h.load()
+		records, err = h.readRecordsLocked(ctx)
+		return err
+	})
+	return records, err
+}
+
+func (h *TaskHost) readRecordsLocked(ctx context.Context) (map[string]taskRecord, error) {
+	records, err := h.load()
+	if err != nil {
+		return nil, err
+	}
+	gone := make(map[string]bool)
+	entries, err := os.ReadDir(filepath.Dir(h.index))
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		id, ownerFile := strings.CutPrefix(entry.Name(), "tasks.json.owner-")
+		if !ownerFile || entry.IsDir() {
+			continue
+		}
+		if _, err := uuid.Parse(id); err != nil {
+			continue
+		}
+		dead, err := h.reapOwner(h.ownerPath(id))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		gone := make(map[string]bool)
-		entries, err := os.ReadDir(filepath.Dir(h.index))
-		if err != nil {
-			return err
+		gone[id] = dead
+	}
+	changed := false
+	for id, task := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		for _, entry := range entries {
-			id, ownerFile := strings.CutPrefix(entry.Name(), "tasks.json.owner-")
-			if !ownerFile || entry.IsDir() {
-				continue
-			}
-			if _, err := uuid.Parse(id); err != nil {
-				continue
-			}
-			dead, err := h.reapOwner(h.ownerPath(id))
-			if err != nil {
-				return err
-			}
-			gone[id] = dead
+		if task.Unassigned {
+			continue
 		}
-		changed := false
-		for id, task := range records {
-			if err := ctx.Err(); err != nil {
-				return err
+		if task.AppName == "" {
+			if err := h.migrateLegacy(ctx, &task); err != nil {
+				return nil, err
 			}
+			records[id], changed = task, true
 			if task.Unassigned {
 				continue
 			}
-			if task.AppName == "" {
-				if err := h.migrateLegacy(ctx, &task); err != nil {
-					return err
-				}
-				records[id], changed = task, true
-				if task.Unassigned {
-					continue
-				}
-			}
-			if taskTerminal(task.Status) {
-				continue
-			}
-			if dead, found := gone[task.Owner]; !found || dead {
-				task.Status = "failed"
-				task.Error = agent.TaskInterrupted
-				task.Owner = ""
-				records[id], changed = task, true
-			}
 		}
-		if changed {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return h.write(records)
+		if taskTerminal(task.Status) {
+			continue
 		}
-		return nil
-	})
-	return records, err
+		if dead, found := gone[task.Owner]; !found || dead {
+			task.Status = "failed"
+			task.Error = agent.TaskInterrupted
+			task.Owner = ""
+			records[id], changed = task, true
+		}
+	}
+	if changed {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := h.write(records); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
 }
 
 func taskTerminal(status string) bool {
@@ -504,6 +512,7 @@ func (h *TaskHost) persistProgress(task agent.Task, owner *flock.Flock) {
 		if err != nil {
 			return err
 		}
+		record.RetryFingerprint = tasks[task.ID].RetryFingerprint
 		tasks[task.ID] = record
 		return h.write(tasks)
 	})
