@@ -139,17 +139,24 @@ func TestAccountCatalogOfflineReopenAndObservations(t *testing.T) {
 
 	ctx := t.Context()
 
+	recordObs := func(connID, modelID string, available bool) {
+		t.Helper()
+		b, err := reg.Resolve(ctx, opts.Scope, model.Ref{ConnectionID: connID, ModelID: modelID})
+		if err != nil {
+			t.Fatalf("Resolve for observation (%s/%s): %v", connID, modelID, err)
+		}
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, b, available); err != nil {
+			t.Fatalf("RecordResult (%s/%s): %v", connID, modelID, err)
+		}
+	}
+
 	// 1. ChatGPT connection + observation on one listed model and one unlisted model.
 	cgptConn, _, err := f.completeLogin(ctx, reg, model.ChatGPTLoginOptions{}, "ChatGPT", "oaiapp_cat1", "chatgpt-ready")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.RecordResult(ctx, modelaccess.Native{}, model.Ref{ConnectionID: cgptConn.ID, ModelID: "alpha"}, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.RecordResult(ctx, modelaccess.Native{}, model.Ref{ConnectionID: cgptConn.ID, ModelID: "delisted-observed"}, true); err != nil {
-		t.Fatal(err)
-	}
+	recordObs(cgptConn.ID, "alpha", true)
+	recordObs(cgptConn.ID, "delisted-observed", true)
 	gotCGPT, err := reg.Discover(ctx, cgptConn.ID)
 	if err != nil || len(gotCGPT) != 2 || gotCGPT[0].ID != "zeta" || gotCGPT[0].DisplayName != "Zeta Model" ||
 		gotCGPT[0].Availability != "unknown" || gotCGPT[1].ID != "alpha" || gotCGPT[1].Availability != "available" {
@@ -182,12 +189,8 @@ func TestAccountCatalogOfflineReopenAndObservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.RecordResult(ctx, modelaccess.Native{}, model.Ref{ConnectionID: apiConn.ID, ModelID: "gpt-b"}, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.RecordResult(ctx, modelaccess.Native{}, model.Ref{ConnectionID: apiConn.ID, ModelID: "old-removed"}, true); err != nil {
-		t.Fatal(err)
-	}
+	recordObs(apiConn.ID, "gpt-b", true)
+	recordObs(apiConn.ID, "old-removed", true)
 	gotAPI, err := reg.Discover(ctx, apiConn.ID)
 	if err != nil || len(gotAPI) != 2 || gotAPI[0].ID != "gpt-a" || gotAPI[0].Availability != "unknown" ||
 		gotAPI[1].ID != "gpt-b" || gotAPI[1].Availability != "available" {
@@ -380,7 +383,11 @@ func TestAccountCatalogAtomicReplaceEmptyFailureAndUnsupported(t *testing.T) {
 	if _, err := reg.Discover(ctx, conn.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.RecordResult(ctx, modelaccess.Native{}, model.Ref{ConnectionID: conn.ID, ModelID: "m1"}, true); err != nil {
+	bM1, err := reg.Resolve(ctx, opts.Scope, model.Ref{ConnectionID: conn.ID, ModelID: "m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RecordResult(ctx, modelaccess.Native{}, bM1, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -931,22 +938,30 @@ func TestAccountCatalogABACredentialIsolation(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			initial  string
-			get1Next string
-			get2Next string
-			wantAuth string
+			mutate   func(store *abaStore, key string, n int)
+			wantAuth string // empty means rejected before wire request
 		}{
 			{
-				name:     "A then mutate B then restore A",
-				initial:  "fixture-A",
-				get1Next: "fixture-B",
-				get2Next: "fixture-A",
-				wantAuth: "Bearer fixture-A",
+				name:    "A then mutate B then restore A",
+				initial: "fixture-A",
+				mutate: func(store *abaStore, key string, n int) {
+					switch n {
+					case 1:
+						_ = store.MemoryStore.Set(key, "fixture-B")
+					case 2:
+						_ = store.MemoryStore.Set(key, "fixture-A")
+					}
+				},
+				wantAuth: "",
 			},
 			{
-				name:     "wire sends B then store restores A before commit",
-				initial:  "fixture-B",
-				get1Next: "fixture-A",
-				get2Next: "fixture-A",
+				name:    "wire sends B then store restores A before commit",
+				initial: "fixture-B",
+				mutate: func(store *abaStore, key string, n int) {
+					if n == 2 {
+						_ = store.MemoryStore.Set(key, "fixture-A")
+					}
+				},
 				wantAuth: "Bearer fixture-B",
 			},
 		} {
@@ -982,20 +997,16 @@ func TestAccountCatalogABACredentialIsolation(t *testing.T) {
 					t.Fatal(err)
 				}
 				store.onGet = func(key, value string, n int) {
-					switch n {
-					case 1:
-						_ = store.MemoryStore.Set(key, tc.get1Next)
-					case 2:
-						_ = store.MemoryStore.Set(key, tc.get2Next)
-					}
+					tc.mutate(store, key, n)
 				}
 
 				_, err = reg.Discover(ctx, conn.ID)
 				if !errors.Is(err, model.ErrReauth) {
 					t.Fatalf("Discover = %v, want ErrReauth", err)
 				}
-				if got := seenAuth.Load(); got != tc.wantAuth {
-					t.Fatalf("wire Authorization = %v, want %q", got, tc.wantAuth)
+				gotAuth, _ := seenAuth.Load().(string)
+				if gotAuth != tc.wantAuth {
+					t.Fatalf("wire Authorization = %q, want %q", gotAuth, tc.wantAuth)
 				}
 				// Ensure current Store secret is fixture-A and AccountCatalog NEVER exposes b-exclusive-model.
 				store.onGet = nil
@@ -1109,9 +1120,9 @@ func TestAccountCatalogABACredentialIsolation(t *testing.T) {
 				}
 			}
 			switch n {
-			case 1: // resolve read A -> swap store to B for RoundTrip
+			case 2: // beginDiscovery finished with A -> swap store to B for RoundTrip
 				_ = store.MemoryStore.Set(key, sessionB)
-			case 2: // RoundTrip read B -> restore A before commitDiscovery
+			case 3: // RoundTrip read B -> restore A before commitDiscovery
 				_ = store.MemoryStore.Set(key, sessionA)
 			}
 		}
@@ -1128,4 +1139,315 @@ func TestAccountCatalogABACredentialIsolation(t *testing.T) {
 			t.Fatalf("ChatGPT AccountCatalog under A = (%+v, %v), want none", cat, err)
 		}
 	})
+}
+
+func TestAccountCatalogObservationIsolation(t *testing.T) {
+	t.Run("env credential switch and late inference result do not contaminate observations", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"common-model"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		opts := model.Options{
+			Scope:             model.Scope{App: "obs-iso", User: "alice"},
+			Database:          filepath.Join(t.TempDir(), "registry.db"),
+			Store:             &model.MemoryStore{},
+			AllowLoopbackHTTP: true,
+		}
+		reg, err := model.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+
+		ctx := t.Context()
+		t.Setenv("TEST_OBS_ENV", "key-A")
+		conn, err := reg.AddEnv(ctx, model.Provider{ID: "p", Endpoint: srv.URL + "/v1", Protocol: model.Chat}, "Env", "TEST_OBS_ENV")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.Discover(ctx, conn.ID); err != nil {
+			t.Fatal(err)
+		}
+		bindingA, err := reg.Resolve(ctx, opts.Scope, model.Ref{ConnectionID: conn.ID, ModelID: "common-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, bindingA, false); err != nil {
+			t.Fatal(err)
+		}
+		if catA, err := reg.AccountCatalog(ctx, conn.ID); err != nil || len(catA.Models) != 1 || catA.Models[0].Availability != "unavailable" {
+			t.Fatalf("under A AccountCatalog = (%+v, %v), want unavailable", catA, err)
+		}
+
+		// Switch env to B and discover common-model: MUST NOT inherit A's unavailable observation.
+		t.Setenv("TEST_OBS_ENV", "key-B")
+		gotB, err := reg.Discover(ctx, conn.ID)
+		if err != nil || len(gotB) != 1 || gotB[0].Availability != "unknown" || gotB[0].Source != "provider" || !gotB[0].ObservedAt.IsZero() {
+			t.Fatalf("under B Discover = (%+v, %v), want unknown/provider/zero ObservedAt", gotB, err)
+		}
+		catB, err := reg.AccountCatalog(ctx, conn.ID)
+		if err != nil || catB.Status != "ready" || len(catB.Models) != 1 ||
+			catB.Models[0].Availability != "unknown" || catB.Models[0].Source != "provider" || !catB.Models[0].ObservedAt.IsZero() {
+			t.Fatalf("under B AccountCatalog = (%+v, %v), want unknown/provider/zero ObservedAt", catB, err)
+		}
+		if obsB, err := reg.Models(ctx, conn.ID); err != nil || len(obsB) != 0 {
+			t.Fatalf("under B Models() = (%+v, %v), want empty", obsB, err)
+		}
+
+		// B records available; then a LATE inference failure from A arrives using bindingA.
+		// B's observation MUST stay available and uncontaminated.
+		bindingB, err := reg.Resolve(ctx, opts.Scope, model.Ref{ConnectionID: conn.ID, ModelID: "common-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, bindingB, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, bindingA, false); err != nil {
+			t.Fatal(err)
+		}
+		catB, err = reg.AccountCatalog(ctx, conn.ID)
+		if err != nil || len(catB.Models) != 1 || catB.Models[0].Availability != "available" || catB.Models[0].Source != "inference" {
+			t.Fatalf("after late A failure, B AccountCatalog = (%+v, %v), want available", catB, err)
+		}
+		// Switching back to A preserves A's own historical observation without touching B.
+		t.Setenv("TEST_OBS_ENV", "key-A")
+		if obsA, err := reg.Models(ctx, conn.ID); err != nil || len(obsA) != 1 || obsA[0].Availability != "unavailable" {
+			t.Fatalf("under A Models() = (%+v, %v), want unavailable", obsA, err)
+		}
+	})
+
+	t.Run("legacy ownerless observations migrate non-destructively and are never treated as verified", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"legacy-model"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		dbPath := filepath.Join(t.TempDir(), "legacy.db")
+		rawDB, err := sql.Open("sqlite3", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rawDB.Exec(`
+			CREATE TABLE model_connections (
+				id TEXT PRIMARY KEY, app TEXT NOT NULL, user TEXT NOT NULL,
+				label TEXT, provider TEXT, endpoint TEXT, protocol TEXT, method TEXT, env TEXT,
+				disabled INTEGER NOT NULL DEFAULT 0, background INTEGER NOT NULL DEFAULT 0,
+				registration TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT ''
+			);
+			CREATE TABLE model_observations (
+				connection TEXT, model TEXT, observed TEXT, status TEXT, PRIMARY KEY(connection,model)
+			);
+			INSERT INTO model_connections(id,app,user,label,provider,endpoint,protocol,method,env)
+			VALUES('conn-legacy','leg-app','alice','Env','p','` + srv.URL + `/v1','chat_completions','environment','TEST_LEGACY_OBS_ENV');
+			INSERT INTO model_observations(connection,model,observed,status)
+			VALUES('conn-legacy','legacy-model','2026-01-01T00:00:00Z','unavailable');
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("TEST_LEGACY_OBS_ENV", "key-current")
+		reg, err := model.Open(model.Options{
+			Scope:             model.Scope{App: "leg-app", User: "alice"},
+			Database:          dbPath,
+			Store:             &model.MemoryStore{},
+			AllowLoopbackHTTP: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+
+		ctx := t.Context()
+		got, err := reg.Discover(ctx, "conn-legacy")
+		if err != nil || len(got) != 1 || got[0].Availability != "unknown" || got[0].Source != "provider" {
+			t.Fatalf("legacy DB Discover = (%+v, %v), want unknown/provider", got, err)
+		}
+		if obs, err := reg.Models(ctx, "conn-legacy"); err != nil || len(obs) != 0 {
+			t.Fatalf("legacy ownerless observation exposed via Models(): (%+v, %v)", obs, err)
+		}
+		// Legacy row was preserved in SQLite with owner='' (non-destructive migration).
+		checkDB, err := sql.Open("sqlite3", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = checkDB.Close() })
+		var count int
+		if err := checkDB.QueryRow("SELECT COUNT(*) FROM model_observations WHERE connection='conn-legacy' AND owner='' AND model='legacy-model'").Scan(&count); err != nil || count != 1 {
+			t.Fatalf("legacy row count = %d, err = %v; want 1 preserved row with owner=''", count, err)
+		}
+	})
+
+	t.Run("chatgpt normal refresh keeps observation while sign-out and relogin isolates it", func(t *testing.T) {
+		const planScope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+		f := newChatGPTFixture(t)
+		f.onAuthCode = func(w http.ResponseWriter, q *http.Request, start url.Values) bool {
+			w.Header().Set("Content-Type", "application/json")
+			code := q.Form.Get("code")
+			expires := int64(3600)
+			if code == "c1" {
+				expires = 1
+			}
+			access := "acc-" + code
+			f.activeAccess.Store(access, true)
+			_ = json.MarshalWrite(w, map[string]any{
+				"id_token":      f.mintID(q.Form.Get("client_id"), "sub-cgpt", start.Get("nonce")),
+				"scope":         planScope,
+				"token_type":    "Bearer",
+				"expires_in":    expires,
+				"access_token":  access,
+				"refresh_token": "ref-" + code,
+			})
+			return true
+		}
+		f.onRefresh = func(w http.ResponseWriter, q *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			f.activeAccess.Store("acc-rotated", true)
+			_ = json.MarshalWrite(w, map[string]any{
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"access_token":  "acc-rotated",
+				"refresh_token": "ref-rotated",
+			})
+			return true
+		}
+		f.onModels = func(w http.ResponseWriter, q *http.Request) bool {
+			fmt.Fprint(w, `{"models":[{"slug":"shared-m","display_name":"Shared","visibility":"list"}]}`)
+			return true
+		}
+
+		opts := model.Options{
+			Scope:    model.Scope{App: "cgpt-obs", User: "alice"},
+			Database: filepath.Join(t.TempDir(), "registry.db"),
+			Store:    newTrackingStore(),
+			ChatGPT:  &model.ChatGPTOptions{AppName: "Obs ChatGPT"},
+		}
+		reg, err := model.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+
+		ctx := t.Context()
+		conn, _, err := f.completeLogin(ctx, reg, model.ChatGPTLoginOptions{}, "CGPT", "oaiapp_obs", "c1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Resolve triggers normal refresh rotation; observation stays valid across refresh.
+		b1, err := reg.Resolve(ctx, opts.Scope, model.Ref{ConnectionID: conn.ID, ModelID: "shared-m"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, b1, false); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := reg.Discover(ctx, conn.ID); err != nil || len(got) != 1 || got[0].Availability != "unavailable" {
+			t.Fatalf("same-session Discover = (%+v, %v), want unavailable", got, err)
+		}
+
+		// Sign out and re-login same subject: new Revision isolates old observation.
+		if err := reg.SignOutChatGPT(ctx, conn.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := f.completeLogin(ctx, reg, model.ChatGPTLoginOptions{ConnectionID: conn.ID}, "CGPT", "", "c2"); err != nil {
+			t.Fatal(err)
+		}
+		got2, err := reg.Discover(ctx, conn.ID)
+		if err != nil || len(got2) != 1 || got2[0].Availability != "unknown" || got2[0].Source != "provider" {
+			t.Fatalf("post-relogin Discover = (%+v, %v), want unknown/provider", got2, err)
+		}
+		// Late inference result using b1 MUST NOT contaminate post-relogin session.
+		if err := reg.RecordResult(ctx, modelaccess.Native{}, b1, false); err != nil {
+			t.Fatal(err)
+		}
+		if cat2, err := reg.AccountCatalog(ctx, conn.ID); err != nil || len(cat2.Models) != 1 || cat2.Models[0].Availability != "unknown" {
+			t.Fatalf("after late b1 result, post-relogin AccountCatalog = (%+v, %v), want unknown", cat2, err)
+		}
+	})
+}
+
+func TestAccountCatalogLateDiscoveryDoesNotEraseNewIdentitySnapshot(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer fixture-B" {
+			fmt.Fprint(w, `{"data":[{"id":"b-model-1"},{"id":"b-model-2"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"id":"a-model"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &abaStore{}
+	reg, err := model.Open(model.Options{
+		Scope:             model.Scope{App: "late-erase", User: "alice"},
+		Database:          filepath.Join(t.TempDir(), "registry.db"),
+		Store:             store,
+		AllowLoopbackHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	ctx := t.Context()
+	conn, err := reg.AddKey(ctx, model.Provider{ID: "p", Endpoint: srv.URL + "/v1", Protocol: model.Chat}, "API", "fixture-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aCaptured := make(chan struct{})
+	releaseA := make(chan struct{})
+	var secretKey atomic.Value
+	store.onGet = func(key, value string, n int) {
+		secretKey.Store(key)
+		if n == 1 && value == "fixture-A" {
+			close(aCaptured)
+			<-releaseA
+		}
+	}
+
+	aErrCh := make(chan error, 1)
+	aDone := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseA) })
+	defer func() {
+		release()
+		<-aDone
+	}()
+	go func() {
+		defer close(aDone)
+		_, err := reg.Discover(ctx, conn.ID)
+		aErrCh <- err
+	}()
+
+	<-aCaptured
+
+	// Switch Store to fixture-B and let B complete Discover while A is paused before beginDiscovery.
+	if err := store.MemoryStore.Set(secretKey.Load().(string), "fixture-B"); err != nil {
+		t.Fatal(err)
+	}
+	if gotB, err := reg.Discover(ctx, conn.ID); err != nil || len(gotB) != 2 || gotB[0].ID != "b-model-1" {
+		t.Fatalf("B Discover = (%+v, %v)", gotB, err)
+	}
+	catBefore, err := reg.AccountCatalog(ctx, conn.ID)
+	if err != nil || catBefore.Status != "ready" || catBefore.DiscoveredAt.IsZero() || len(catBefore.Models) != 2 {
+		t.Fatalf("B AccountCatalog before A resumes = (%+v, %v)", catBefore, err)
+	}
+
+	// Resume A: A must fail closed with ErrReauth AND MUST NOT erase or alter B's valid snapshot.
+	release()
+	if err := <-aErrCh; !errors.Is(err, model.ErrReauth) {
+		t.Fatalf("stale A Discover = %v, want ErrReauth", err)
+	}
+	catAfter, err := reg.AccountCatalog(ctx, conn.ID)
+	if err != nil || catAfter.Status != "ready" || !catAfter.DiscoveredAt.Equal(catBefore.DiscoveredAt) ||
+		len(catAfter.Models) != 2 || catAfter.Models[0].ID != "b-model-1" || catAfter.Models[1].ID != "b-model-2" {
+		t.Fatalf("B AccountCatalog after stale A = (%+v, %v), want unchanged ready with DiscoveredAt %v", catAfter, err, catBefore.DiscoveredAt)
+	}
 }

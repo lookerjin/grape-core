@@ -48,19 +48,30 @@ type catalogEntry struct {
 	DisplayName string `json:"display_name,omitempty"`
 }
 
-// Models lists last observed model selections without contacting the provider.
+// Models lists last observed model selections for the connection's current local credential
+// identity without contacting the provider.
 func (r *Registry) Models(ctx context.Context, id string) ([]AccountModel, error) {
-	_, _, e := r.connection(ctx, r.db, id)
+	c, env, e := r.connection(ctx, r.db, id)
 	if e != nil {
 		return nil, e
 	}
-	return r.observations(ctx, r.db, id)
+	if c.Disabled {
+		return nil, nil
+	}
+	owner, err := r.catalogOwner(ctx, r.db, c, env)
+	if err != nil || owner == "" {
+		return nil, nil
+	}
+	return r.observations(ctx, r.db, id, owner)
 }
 
 func (r *Registry) observations(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, id string) ([]AccountModel, error) {
-	rows, e := db.QueryContext(ctx, "SELECT model,status,observed FROM model_observations WHERE connection=? ORDER BY model", id)
+}, id, owner string) ([]AccountModel, error) {
+	if owner == "" {
+		return nil, nil
+	}
+	rows, e := db.QueryContext(ctx, "SELECT model,status,observed FROM model_observations WHERE connection=? AND owner=? ORDER BY model", id, owner)
 	if e != nil {
 		return nil, e
 	}
@@ -82,13 +93,20 @@ func (r *Registry) observations(ctx context.Context, db interface {
 	return out, rows.Err()
 }
 
-// RecordResult records a completed native model invocation or a model-specific rejection.
-func (r *Registry) RecordResult(ctx context.Context, _ modelaccess.Native, ref Ref, available bool) error {
+// RecordResult records a completed native model invocation or a model-specific rejection
+// bound to the actual credential identity carried by the resolved binding.
+func (r *Registry) RecordResult(ctx context.Context, _ modelaccess.Native, binding Binding, available bool) error {
+	owner := binding.ObservationOwner(modelaccess.Native{})
+	if owner == "" || binding.Ref.ConnectionID == "" || binding.Ref.ModelID == "" {
+		return ErrReauth
+	}
 	status := "unavailable"
 	if available {
 		status = "available"
 	}
-	_, e := r.db.ExecContext(ctx, `INSERT OR REPLACE INTO model_observations SELECT id,?,?,? FROM model_connections WHERE id=? AND app=? AND user=?`, ref.ModelID, time.Now().UTC().Format(time.RFC3339Nano), status, ref.ConnectionID, r.scope.App, r.scope.User)
+	_, e := r.db.ExecContext(ctx, `INSERT OR REPLACE INTO model_observations(connection,owner,model,observed,status)
+		SELECT id,?,?,?,? FROM model_connections WHERE id=? AND app=? AND user=?`,
+		owner, binding.Ref.ModelID, time.Now().UTC().Format(time.RFC3339Nano), status, binding.Ref.ConnectionID, r.scope.App, r.scope.User)
 	return e
 }
 
@@ -189,8 +207,8 @@ func recordDiscoveryOwner(ctx context.Context, owner string) {
 	}
 }
 
-func (r *Registry) projectCatalogModels(ctx context.Context, id string, entries []catalogEntry) ([]AccountModel, error) {
-	known, err := r.observations(ctx, r.db, id)
+func (r *Registry) projectCatalogModels(ctx context.Context, id, owner string, entries []catalogEntry) ([]AccountModel, error) {
+	known, err := r.observations(ctx, r.db, id, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +268,7 @@ func (r *Registry) AccountCatalog(ctx context.Context, id string) (AccountCatalo
 	if err := json.Unmarshal([]byte(modelsJSON), &entries); err != nil {
 		return AccountCatalog{Status: "none"}, nil
 	}
-	models, err := r.projectCatalogModels(ctx, c.ID, entries)
+	models, err := r.projectCatalogModels(ctx, c.ID, owner, entries)
 	if err != nil {
 		return AccountCatalog{}, err
 	}
@@ -268,12 +286,19 @@ func (r *Registry) beginDiscovery(ctx context.Context, id, startOwner string) (s
 		return "", 0, err
 	}
 	defer tx.Rollback()
-	c, _, err := r.connection(ctx, tx, id)
+	c, env, err := r.connection(ctx, tx, id)
 	if err != nil {
 		return "", 0, err
 	}
 	if c.Disabled {
 		return "", 0, ErrNotConfigured
+	}
+	currentOwner, err := r.catalogOwner(ctx, tx, c, env)
+	if err != nil {
+		return "", 0, err
+	}
+	if subtle.ConstantTimeCompare([]byte(currentOwner), []byte(startOwner)) != 1 {
+		return "", 0, ErrReauth
 	}
 	var generation, existingOwner string
 	var nextSeq int64
@@ -353,7 +378,7 @@ func (r *Registry) commitDiscovery(ctx context.Context, id, startOwner, generati
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
-		return r.projectCatalogModels(ctx, id, entries)
+		return r.projectCatalogModels(ctx, id, startOwner, entries)
 	}
 	var rowGen, rowModelsJSON, rowOwner string
 	var rowCommitted int64
@@ -367,7 +392,7 @@ func (r *Registry) commitDiscovery(ctx context.Context, id, startOwner, generati
 			return nil, ErrReauth
 		}
 		_ = tx.Rollback()
-		return r.projectCatalogModels(ctx, id, newer)
+		return r.projectCatalogModels(ctx, id, startOwner, newer)
 	}
 	return nil, ErrReauth
 }

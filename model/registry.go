@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/agent"
@@ -138,7 +139,9 @@ func Open(o Options) (*Registry, error) {
    app TEXT, user TEXT, connection TEXT, model TEXT, PRIMARY KEY(app,user)
  );
  CREATE TABLE IF NOT EXISTS model_observations (
-   connection TEXT, model TEXT, observed TEXT, status TEXT, PRIMARY KEY(connection,model)
+   connection TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL,
+   observed TEXT NOT NULL, status TEXT NOT NULL,
+   PRIMARY KEY(connection,owner,model)
  );
  CREATE TABLE IF NOT EXISTS model_catalog_snapshots (
    connection TEXT PRIMARY KEY, generation TEXT NOT NULL,
@@ -154,6 +157,10 @@ func Open(o Options) (*Registry, error) {
 		return nil, e
 	}
 	if e = ensureDefaultRevision(db); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureObservationOwner(db); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -200,6 +207,37 @@ func ensureDefaultRevision(db *sql.DB) error {
 	}
 	if !exists {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE model_defaults ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Upgrade legacy (connection, model) observations non-destructively to (connection, owner, model).
+// Existing rows without an owner receive owner='' so they are never treated as verified for any active identity.
+func ensureObservationOwner(db *sql.DB) error {
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info('model_observations') WHERE name='owner')").Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE model_observations_v2 (
+				connection TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL,
+				observed TEXT NOT NULL, status TEXT NOT NULL,
+				PRIMARY KEY(connection,owner,model)
+			);
+			INSERT INTO model_observations_v2(connection,owner,model,observed,status)
+			SELECT COALESCE(connection,''), '', COALESCE(model,''), COALESCE(observed,''), COALESCE(status,'')
+			FROM model_observations;
+			DROP TABLE model_observations;
+			ALTER TABLE model_observations_v2 RENAME TO model_observations;`); err != nil {
 			return err
 		}
 	}
@@ -344,6 +382,8 @@ type Binding struct {
 	Ref       Ref
 	Provider  Provider
 	key       string
+	owner     string
+	wireOwner *atomic.Pointer[string]
 	transport http.RoundTripper
 	chatGPT   bool
 }
@@ -353,6 +393,17 @@ func (b Binding) GoString() string { return b.String() }
 
 // APIKey is for a trusted native model constructor only.
 func (b Binding) NativeAPIKey(modelaccess.Native) string { return b.key }
+
+// ObservationOwner returns the opaque identity fingerprint of the credential
+// actually used by this binding. It never exposes credential material.
+func (b Binding) ObservationOwner(modelaccess.Native) string {
+	if b.wireOwner != nil {
+		if v := b.wireOwner.Load(); v != nil && *v != "" {
+			return *v
+		}
+	}
+	return b.owner
+}
 
 // IsChatGPT identifies the subscription policy associated with this binding.
 func (b Binding) IsChatGPT(modelaccess.Native) bool { return b.chatGPT }
@@ -432,7 +483,12 @@ func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, b
 		nativeKey = ""
 		key = ""
 	}
-	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, chatGPT: c.Method == chatGPTMethod, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
+	lastOwner := new(atomic.Pointer[string])
+	if owner != "" {
+		o := owner
+		lastOwner.Store(&o)
+	}
+	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, owner: owner, wireOwner: lastOwner, chatGPT: c.Method == chatGPTMethod, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
 		if q.URL.Scheme != u.Scheme || !strings.EqualFold(q.URL.Host, u.Host) || q.URL.User != nil {
 			return nil, errors.New("credential target mismatch")
 		}
@@ -487,6 +543,8 @@ func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, b
 			q.Header.Set("X-Goog-Api-Key", key)
 		}
 		if c.Method == "api_key" || c.Method == "environment" {
+			o := owner
+			lastOwner.Store(&o)
 			recordDiscoveryOwner(q.Context(), owner)
 		}
 		if c.Method == "oauth" {
@@ -494,6 +552,8 @@ func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, b
 			if e != nil {
 				return nil, e
 			}
+			o := freshOwner
+			lastOwner.Store(&o)
 			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
@@ -502,6 +562,8 @@ func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, b
 			if e != nil {
 				return nil, e
 			}
+			o := freshOwner
+			lastOwner.Store(&o)
 			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}

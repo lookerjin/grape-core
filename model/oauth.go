@@ -220,6 +220,7 @@ func (r *Registry) accessTokenWithOwner(ctx context.Context, c Connection) (stri
 			return "", "", ErrCredentialUnavailable
 		}
 		if _, delErr := tx.ExecContext(context.Background(), "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID); delErr == nil {
+			_, _ = tx.ExecContext(context.Background(), "DELETE FROM model_observations WHERE connection=?", c.ID)
 			_ = tx.Commit()
 		}
 		return "", "", ErrReauth

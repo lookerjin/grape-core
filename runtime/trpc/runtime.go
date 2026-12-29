@@ -1149,7 +1149,9 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 					evt.Payload = agent.MustPayload(body)
 				}
 				if modelResponded && evt.Kind == agent.EventCompleted || evt.Kind == agent.EventFailed && class == "model_not_found" {
-					_ = rt.registry.RecordResult(ctx, modelaccess.Native{}, *req.ModelRef, evt.Kind == agent.EventCompleted)
+					if selected != nil && selected.binding != nil {
+						_ = rt.registry.RecordResult(ctx, modelaccess.Native{}, *selected.binding, evt.Kind == agent.EventCompleted)
+					}
 				}
 			}
 			rt.finishSession(req.UserID, req.SessionID, runID, st, unlock)
