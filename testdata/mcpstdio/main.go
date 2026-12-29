@@ -16,12 +16,13 @@ import (
 )
 
 type echoIn struct {
-	Message        string `json:"message" jsonschema:"required,description=Text to echo"`
-	IsError        bool   `json:"is_error,omitempty" jsonschema:"description=Return MCP CallToolResult with isError=true"`
-	Empty          bool   `json:"empty,omitempty" jsonschema:"description=Return empty content slice"`
-	TransportError bool   `json:"transport_error,omitempty" jsonschema:"description=Return a JSON-RPC protocol error"`
-	Exit           bool   `json:"exit,omitempty" jsonschema:"description=Exit the server process before replying"`
-	DelayMS        int    `json:"delay_ms,omitempty" jsonschema:"description=Sleep milliseconds before replying"`
+	Message        string   `json:"message" jsonschema:"required,description=Text to echo"`
+	IsError        bool     `json:"is_error,omitempty" jsonschema:"description=Return MCP CallToolResult with isError=true"`
+	Empty          bool     `json:"empty,omitempty" jsonschema:"description=Return empty content slice"`
+	TransportError bool     `json:"transport_error,omitempty" jsonschema:"description=Return a JSON-RPC protocol error"`
+	Exit           bool     `json:"exit,omitempty" jsonschema:"description=Exit the server process before replying"`
+	DelayMS        int      `json:"delay_ms,omitempty" jsonschema:"description=Sleep milliseconds before replying"`
+	EnvKeys        []string `json:"env_keys,omitempty" jsonschema:"description=Optional environment variable names to inspect"`
 }
 
 type echoOut struct {
@@ -76,7 +77,17 @@ func main() {
 					IsError: in.IsError,
 				}, nil
 			}
-			out := echoOut{Text: "echo:" + in.Message + " env:" + os.Getenv("FAKE_API_KEY")}
+			textOut := "echo:" + in.Message + " env:" + os.Getenv("FAKE_API_KEY")
+			if len(in.EnvKeys) > 0 {
+				envVals := make(map[string]string, len(in.EnvKeys))
+				for _, k := range in.EnvKeys {
+					envVals[k] = os.Getenv(k)
+				}
+				if rawEnv, err := json.Marshal(envVals); err == nil {
+					textOut += " keys:" + string(rawEnv)
+				}
+			}
+			out := echoOut{Text: textOut}
 			text, err := json.Marshal(out)
 			if err != nil {
 				return nil, err

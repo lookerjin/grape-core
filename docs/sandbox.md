@@ -47,6 +47,6 @@ Skill execution uses `skill_run` when `skills.knowledge_only` is false. `workspa
 
 Workspace file tools use `os.Root`. A symlink whose target is outside the workspace is rejected. An absolute symlink is also rejected, even when the target is inside the workspace. That is an `os.Root` limit, not a separate policy.
 
-Stdio MCP, after `trust: host`, is started with a minimal environment on Linux (`env -i` plus `PATH`, `HOME`, `LANG`, `TERM`, and the other shell startup names). On Windows the upstream stdio client is started as given, so the server still inherits the host environment. That path was not executed here.
+Stdio MCP, after `trust: host`, is started with a minimal environment on Unix (`env -i` plus `PATH`, `HOME`, `LANG`, `TERM`, and the other shell startup names). On Windows non-allowlisted host environment variables are scrubbed to empty values case-insensitively before process launch while preserving the minimal Windows core variables (`PATH`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `SYSTEMDRIVE`).
 
 Git status and diff are fixed argv inspections. They are not the sandbox command path, and they do not stage files.
