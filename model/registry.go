@@ -122,7 +122,12 @@ func Open(o Options) (*Registry, error) {
 	if e = file.Close(); e != nil {
 		return nil, e
 	}
-	u := url.URL{Scheme: "file", Path: o.Database, RawQuery: "_busy_timeout=5000&_txlock=immediate"}
+	// Keep a Windows drive letter in the URI path (file:///C:/...), outside the authority.
+	path := filepath.ToSlash(o.Database)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "_busy_timeout=5000&_txlock=immediate"}
 	db, e := sql.Open("sqlite3", u.String())
 	if e != nil {
 		return nil, e
