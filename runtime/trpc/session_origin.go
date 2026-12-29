@@ -49,6 +49,12 @@ func (s *originSessionService) CreateSession(ctx context.Context, key session.Ke
 	return s.Service.CreateSession(ctx, key, initial, opts...)
 }
 
+// EnqueueSummaryJob suppresses automatic background summarization from tRPC's
+// Runner. Session summarization in grape-core is strictly explicit.
+func (s *originSessionService) EnqueueSummaryJob(context.Context, *session.Session, string, bool) error {
+	return nil
+}
+
 func (s *originSessionService) ListSessions(ctx context.Context, userKey session.UserKey, opts ...session.Option) ([]*session.Session, error) {
 	if s.listSessionsHook != nil {
 		return s.listSessionsHook(ctx, userKey, opts...)

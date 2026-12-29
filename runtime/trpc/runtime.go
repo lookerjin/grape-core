@@ -343,12 +343,19 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
 	}
+	if cfg.Context.Summary.Enabled {
+		sessOpts = append(sessOpts,
+			sqlitesession.WithSummarizer(rt.newSessionSummarizer()),
+			sqlitesession.WithCascadeFullSessionSummary(false),
+			sqlitesession.WithAsyncSummaryNum(1),
+		)
+	}
 	sessions, err := sqlitesession.NewService(db, sessOpts...)
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
 	}
 	rt.sessions = &originSessionService{Service: sessions}
-	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs); err != nil {
+	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs+";"+initSessionSummaryGuard); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}
 	if _, err := db.ExecContext(startup, initUsageLedgerStmt); err != nil {
@@ -544,6 +551,7 @@ func (rt *Runtime) executionOptions(ws, instruction string, mdl model.Model, too
 		llmagent.WithInstruction(instruction),
 		llmagent.WithGenerationConfig(generationConfig(rt.cfg)),
 		llmagent.WithMaxHistoryRuns(rt.cfg.Context.MaxHistoryMessages),
+		llmagent.WithAddSessionSummary(rt.cfg.Context.Summary.Enabled),
 		llmagent.WithEnableContextCompaction(rt.cfg.Context.Compaction),
 		llmagent.WithContextCompactionOversizedToolResultMaxTokens(rt.cfg.Context.OversizedToolResultTokens),
 		// The framework default executes fenced code blocks without the

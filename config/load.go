@@ -133,6 +133,9 @@ func (c Config) Validate() error {
 	if c.Context.OversizedToolResultTokens < 0 || (c.Context.OversizedToolResultTokens > 0 && !c.Context.Compaction) {
 		return agent.Invalid("context.oversized_tool_result_tokens", fmt.Errorf("use a non-negative limit and enable compaction for a positive limit"))
 	}
+	if err := validateSummaryConfig(c.Context.Summary); err != nil {
+		return err
+	}
 	if c.Goal.Promise != "" && c.Goal.Promise != "<promise>DONE</promise>" {
 		return agent.Invalid("goal.promise", fmt.Errorf("custom promise markers are unsupported; use the native update_goal tool"))
 	}
@@ -224,6 +227,25 @@ func checkHeaderValue(key, value string) error {
 		return nil
 	}
 	return agent.Invalid("mcp.headers."+key, fmt.Errorf("header values must be env:NAME, file:PATH, or ${NAME} references"))
+}
+
+func validateSummaryConfig(s SessionSummaryConfig) error {
+	if s.KeepRecentTurns != nil && *s.KeepRecentTurns < 0 {
+		return agent.Invalid("context.summary.keep_recent_turns", fmt.Errorf("must be non-negative"))
+	}
+	if s.MaxWords < 0 {
+		return agent.Invalid("context.summary.max_words", fmt.Errorf("must be non-negative"))
+	}
+	if s.Prompt != "" && !strings.Contains(s.Prompt, "{conversation_text}") {
+		return agent.Invalid("context.summary.prompt", fmt.Errorf("must include {conversation_text} placeholder"))
+	}
+	if s.SystemPrompt != "" && (strings.Contains(s.SystemPrompt, "{conversation_text}") || strings.Contains(s.SystemPrompt, "{previous_summary}")) {
+		return agent.Invalid("context.summary.system_prompt", fmt.Errorf("must not include conversation or previous_summary placeholders"))
+	}
+	if s.MaxWords > 0 && s.Prompt != "" && !strings.Contains(s.Prompt, "{max_summary_words}") && !strings.Contains(s.SystemPrompt, "{max_summary_words}") {
+		return agent.Invalid("context.summary.max_words", fmt.Errorf("custom prompt or system_prompt must include {max_summary_words} when max_words > 0"))
+	}
+	return nil
 }
 
 // RedactedYAML returns YAML with secrets removed.
