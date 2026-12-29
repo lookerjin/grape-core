@@ -720,3 +720,390 @@ mcp:
 		t.Fatal("expected unlisted plugin env ref to remain denied even with CredentialBinding")
 	}
 }
+
+func TestMCPGrantLifecycleBlocksDisableRemoveAndRefReuseBypasses(t *testing.T) {
+	const (
+		tok = "virtual-lifecycle-token-901"
+		key = "virtual-lifecycle-key-902"
+	)
+	t.Setenv("MCP_LC_TOK", tok)
+	t.Setenv("MCP_LC_KEY", key)
+
+	srvA := newAuthStreamableServer(t, "srv-A", tok, key)
+	srvB := newAuthStreamableServer(t, "srv-B", tok, key)
+	assertDeniedStartup := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected denial, got nil", label)
+		}
+		if !errors.Is(err, agent.ErrPermissionDenied) {
+			t.Fatalf("%s: expected agent.ErrPermissionDenied, got %v", label, err)
+		}
+		var se *mcp.StartupError
+		if !errors.As(err, &se) || se.Reason != mcp.ReasonCredentialDenied {
+			t.Fatalf("%s: expected *mcp.StartupError with ReasonCredentialDenied, got %T (%v)", label, err, err)
+		}
+		if strings.Contains(err.Error(), tok) || strings.Contains(err.Error(), key) {
+			t.Fatalf("%s: error leaked synthetic credential: %v", label, err)
+		}
+	}
+
+	// 1. Explicit binding: disable+drop/modify binding, disable+clear+re-enable,
+	//    remove+re-add (same name or alias), and cross-server ref reuse must NEVER
+	//    send credentials to srvB until explicitly re-authorized.
+	t.Run("explicit_binding_disable_remove_and_ref_reuse", func(t *testing.T) {
+		srvA.reset()
+		srvB.reset()
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.MCP.Strict = true
+		cfg.MCP.Servers = []config.MCPServerConfig{{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvA.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			CredentialBinding: &config.MCPCredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      srvA.url,
+				Scope:         mcp.ScopeExact,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}}
+		rt, err := New(Options{Config: &cfg, Model: whoamiModel("svc"), DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		defer rt.Close()
+		callWhoami(t, rt, "svc", "srv-A")
+
+		// 1a. Confirmed bypass attempt: disable while dropping binding and switching URL to B.
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       false,
+		})
+		assertDeniedStartup(t, "disable+drop-binding+retarget", err)
+		// Prior connection to srvA remains live after failed SetMCP.
+		callWhoami(t, rt, "svc", "srv-A")
+
+		// 1b. Two-step bypass attempt: disable by stripping credentials + changing URL to B,
+		//     then re-enable with old credential ref and no binding.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:      "svc",
+			Transport: "streamable",
+			URL:       srvB.url,
+			Enabled:   false,
+		}); err != nil {
+			t.Fatalf("disable without credentials failed: %v", err)
+		}
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "disable-clear+re-enable-B", err)
+
+		// 1c. Re-enabling original endpoint A with matching binding still works.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvA.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+			CredentialBinding: &mcp.CredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      srvA.url,
+				Scope:         mcp.ScopeExact,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}); err != nil {
+			t.Fatalf("re-enable original endpoint A failed: %v", err)
+		}
+		callWhoami(t, rt, "svc", "srv-A")
+
+		// 1d. RemoveMCP then re-add same name or new name with old credential ref pointing to B.
+		if err := rt.RemoveMCP(context.Background(), "svc"); err != nil {
+			t.Fatalf("RemoveMCP failed: %v", err)
+		}
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "remove+re-add-same-name-B", err)
+
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:      "svc-clone",
+			Transport: "streamable",
+			URL:       srvB.url,
+			Headers:   map[string]string{"Authorization": "${MCP_LC_TOK}", "X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:   true,
+		})
+		assertDeniedStartup(t, "remove+re-add-other-name-interpolation-B", err)
+
+		// Verify srvB received ZERO requests across every bypass attempt.
+		if hits, auths, keys := srvB.snapshot(); hits != 0 {
+			t.Fatalf("srvB received %d unauthorized requests (auths=%v keys=%v)", hits, auths, keys)
+		}
+
+		// 1e. Explicit re-authorization to srvB succeeds and delivers credentials to srvB.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+			CredentialBinding: &mcp.CredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      srvB.url,
+				Scope:         mcp.ScopeExact,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}); err != nil {
+			t.Fatalf("explicit re-authorization to srvB failed: %v", err)
+		}
+		callWhoami(t, rt, "svc", "srv-B")
+		if hits, auths, keys := srvB.snapshot(); hits == 0 || auths[0] != tok || keys[0] != key {
+			t.Fatalf("explicitly authorized srvB did not receive expected creds: hits=%d auths=%v keys=%v", hits, auths, keys)
+		}
+	})
+
+	// 2. Implicit (legacy) grant & startup-disabled server: original endpoint A
+	//    disable/re-enable works; retargeting to B via disable, remove, or
+	//    holding old ref on another server fails until explicitly re-authorized.
+	t.Run("implicit_grant_and_startup_disabled_server", func(t *testing.T) {
+		srvA.reset()
+		srvB.reset()
+		disabled := false
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.MCP.Strict = true
+		cfg.MCP.Servers = []config.MCPServerConfig{
+			{
+				Name:          "legacy",
+				Transport:     "streamable",
+				URL:           srvA.url,
+				CredentialRef: "env:MCP_LC_TOK",
+				Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+			{
+				Name:          "dormant",
+				Transport:     "streamable",
+				URL:           srvA.url,
+				CredentialRef: "env:MCP_LC_TOK",
+				Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+				Enabled:       &disabled,
+			},
+		}
+		rt, err := New(Options{Config: &cfg, Model: whoamiModel("legacy"), DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		defer rt.Close()
+		callWhoami(t, rt, "legacy", "srv-A")
+
+		// Normal disable then re-enable on original endpoint A succeeds.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           srvA.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       false,
+		}); err != nil {
+			t.Fatalf("disable legacy on A failed: %v", err)
+		}
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           srvA.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		}); err != nil {
+			t.Fatalf("re-enable legacy on A failed: %v", err)
+		}
+		callWhoami(t, rt, "legacy", "srv-A")
+
+		// Startup-disabled server cannot be enabled on B without explicit binding.
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "dormant",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "dormant-enable-B", err)
+
+		// Disable+clear then re-enable legacy on B fails.
+		if err := rt.SetMCP(context.Background(), mcp.Server{Name: "legacy", Transport: "streamable", URL: srvB.url, Enabled: false}); err != nil {
+			t.Fatalf("disable+clear legacy failed: %v", err)
+		}
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "legacy-clear+re-enable-B", err)
+
+		// Remove then re-add legacy on B fails.
+		if err := rt.RemoveMCP(context.Background(), "legacy"); err != nil {
+			t.Fatalf("RemoveMCP legacy failed: %v", err)
+		}
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "legacy-remove+re-add-B", err)
+
+		// Zero hits on srvB before explicit authorization.
+		if hits, auths, keys := srvB.snapshot(); hits != 0 {
+			t.Fatalf("srvB received %d unauthorized requests (auths=%v keys=%v)", hits, auths, keys)
+		}
+
+		// Explicit re-authorization to srvB succeeds.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           srvB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+			CredentialBinding: &mcp.CredentialBinding{
+				Server:        "legacy",
+				Transport:     "streamable",
+				Endpoint:      srvB.url,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}); err != nil {
+			t.Fatalf("explicit re-authorization of legacy to srvB failed: %v", err)
+		}
+		callWhoami(t, rt, "legacy", "srv-B")
+		if hits, auths, keys := srvB.snapshot(); hits == 0 || auths[0] != tok || keys[0] != key {
+			t.Fatalf("explicitly authorized legacy srvB missing creds: hits=%d auths=%v keys=%v", hits, auths, keys)
+		}
+	})
+
+	// 3. SSE transport + redirect guard + probe/StartupError layering.
+	t.Run("sse_grant_lifecycle_and_redirect_guard", func(t *testing.T) {
+		sseA := newAuthSSEServer(t, "sse-A", "", tok, key)
+		sseB := newAuthSSEServer(t, "sse-B", "", tok, key)
+		redirToB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, sseB.url, http.StatusTemporaryRedirect)
+		}))
+		defer redirToB.Close()
+
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.MCP.Strict = true
+		cfg.MCP.Servers = []config.MCPServerConfig{{
+			Name:          "sse",
+			Transport:     "sse",
+			URL:           sseA.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			CredentialBinding: &config.MCPCredentialBinding{
+				Server:        "sse",
+				Transport:     "sse",
+				Endpoint:      sseA.url,
+				Scope:         mcp.ScopeOrigin,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}}
+		rt, err := New(Options{Config: &cfg, Model: whoamiModel("sse"), DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("SSE New failed: %v", err)
+		}
+		defer rt.Close()
+		callWhoami(t, rt, "sse", "sse-A")
+
+		// Disable + remove + attempt to re-add on sseB without binding must fail.
+		if err := rt.RemoveMCP(context.Background(), "sse"); err != nil {
+			t.Fatalf("RemoveMCP sse failed: %v", err)
+		}
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "sse",
+			Transport:     "sse",
+			URL:           sseB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+		})
+		assertDeniedStartup(t, "sse-remove+re-add-B", err)
+
+		// Even with an explicit binding to redirToB, a 307 redirect to sseB is blocked
+		// by the layered endpointGuardHandler + mcpHTTPProbe without leaking credentials.
+		err = rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "sse",
+			Transport:     "sse",
+			URL:           redirToB.URL + "/sse",
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+			CredentialBinding: &mcp.CredentialBinding{
+				Server:        "sse",
+				Transport:     "sse",
+				Endpoint:      redirToB.URL + "/sse",
+				Scope:         mcp.ScopeOrigin,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		})
+		assertDeniedStartup(t, "sse-redirect-to-B", err)
+		if hits, auths, keys := sseB.snapshot(); hits != 0 {
+			t.Fatalf("sseB received %d unauthorized requests (auths=%v keys=%v)", hits, auths, keys)
+		}
+
+		// Explicit re-authorization to sseB succeeds.
+		if err := rt.SetMCP(context.Background(), mcp.Server{
+			Name:          "sse",
+			Transport:     "sse",
+			URL:           sseB.url,
+			CredentialRef: "env:MCP_LC_TOK",
+			Headers:       map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			Enabled:       true,
+			CredentialBinding: &mcp.CredentialBinding{
+				Server:        "sse",
+				Transport:     "sse",
+				Endpoint:      sseB.url,
+				Scope:         mcp.ScopeOrigin,
+				CredentialRef: "env:MCP_LC_TOK",
+				HeaderRefs:    map[string]string{"X-API-Key": "env:MCP_LC_KEY"},
+			},
+		}); err != nil {
+			t.Fatalf("explicit SSE re-authorization to sseB failed: %v", err)
+		}
+		callWhoami(t, rt, "sse", "sse-B")
+		if hits, auths, keys := sseB.snapshot(); hits == 0 || auths[0] != tok || keys[0] != key {
+			t.Fatalf("explicitly authorized sseB missing creds: hits=%d auths=%v keys=%v", hits, auths, keys)
+		}
+	})
+}

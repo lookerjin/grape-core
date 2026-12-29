@@ -91,6 +91,9 @@ func (rt *Runtime) openMCP(ctx context.Context) (resultErr error) {
 		return err
 	}
 	for _, server := range rt.mcpServers {
+		rt.mcpGrants.RecordServer(server)
+	}
+	for _, server := range rt.mcpServers {
 		if !server.Enabled {
 			rt.mcpStatus = append(rt.mcpStatus, mcp.Status{
 				Name: server.Name, Transport: transportOf(server), State: "disabled",

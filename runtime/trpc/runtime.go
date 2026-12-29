@@ -182,6 +182,7 @@ type Runtime struct {
 	hookRunner          *hooks.Runner
 	pluginHooks         []hooks.Spec
 	mcpServers          []mcp.Server
+	mcpGrants           mcp.GrantSet
 	resolved            plugin.Resolved
 	definitions         []plugin.Definition
 	pluginTools         map[string][]tool.Tool

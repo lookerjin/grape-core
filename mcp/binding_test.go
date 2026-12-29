@@ -173,4 +173,123 @@ func TestAuthorizeEndpointValidationAndReplacement(t *testing.T) {
 	if err := CheckReplacementAuthorization(&unboundPrior, retargeted); !errors.Is(err, ErrCredentialBinding) {
 		t.Fatalf("expected rejection when retargeting credential without binding, got %v", err)
 	}
+
+	// Disabled replacements must NOT bypass binding/retargeting checks either.
+	disabledDrop := dropped
+	disabledDrop.Enabled = false
+	if err := CheckReplacementAuthorization(&base, disabledDrop); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("expected rejection when dropping binding on disabled replacement, got %v", err)
+	}
+	disabledRetarget := retargeted
+	disabledRetarget.Enabled = false
+	if err := CheckReplacementAuthorization(&unboundPrior, disabledRetarget); !errors.Is(err, ErrCredentialBinding) {
+		t.Fatalf("expected rejection when retargeting on disabled replacement, got %v", err)
+	}
+}
+
+func TestGrantSetDecouplesLifecycleFromEnabledAndRemoval(t *testing.T) {
+	urlA := "http://127.0.0.1:9101/mcp"
+	urlB := "http://127.0.0.1:9102/mcp"
+
+	t.Run("explicit_grant_survives_disable_clear_and_remove", func(t *testing.T) {
+		var grants GrantSet
+		srvA := Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           urlA,
+			CredentialRef: "env:TOK_A",
+			Enabled:       true,
+			CredentialBinding: &CredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      urlA,
+				CredentialRef: "env:TOK_A",
+			},
+		}
+		grants.RecordServer(srvA)
+
+		// Dropping binding while disabled is rejected.
+		if err := grants.Check(Server{Name: "svc", Transport: "streamable", URL: urlB, CredentialRef: "env:TOK_A", Enabled: false}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected ErrCredentialBinding for disabled drop, got %v", err)
+		}
+		// Clearing credentials while disabled is allowed, and does not delete the grant.
+		if err := grants.Check(Server{Name: "svc", Transport: "streamable", URL: urlB, Enabled: false}); err != nil {
+			t.Fatalf("disabling without credentials failed: %v", err)
+		}
+		// Re-enabling with old ref on B without binding is still rejected.
+		if err := grants.Check(Server{Name: "svc", Transport: "streamable", URL: urlB, CredentialRef: "env:TOK_A", Enabled: true}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected ErrCredentialBinding after clear+re-enable on B, got %v", err)
+		}
+		// Reusing the same underlying env var via ${NAME} under another server name is rejected.
+		if err := grants.Check(Server{Name: "other", Transport: "streamable", URL: urlB, Headers: map[string]string{"Authorization": "Bearer ${TOK_A}"}, Enabled: true}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected ErrCredentialBinding for cross-server ${TOK_A} reuse, got %v", err)
+		}
+		// Original endpoint with matching binding stays allowed.
+		if err := grants.Check(srvA); err != nil {
+			t.Fatalf("expected original endpoint A to remain authorized, got %v", err)
+		}
+		// Explicit re-authorization to B succeeds.
+		srvB := Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           urlB,
+			CredentialRef: "env:TOK_A",
+			Enabled:       true,
+			CredentialBinding: &CredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      urlB,
+				CredentialRef: "env:TOK_A",
+			},
+		}
+		if err := grants.Check(srvB); err != nil {
+			t.Fatalf("expected explicit re-auth to B to succeed, got %v", err)
+		}
+	})
+
+	t.Run("disabled_tampered_startup_pins_binding_endpoint_not_url", func(t *testing.T) {
+		var grants GrantSet
+		grants.RecordServer(Server{
+			Name:          "svc",
+			Transport:     "streamable",
+			URL:           urlB,
+			CredentialRef: "env:TOK_A",
+			Enabled:       false,
+			CredentialBinding: &CredentialBinding{
+				Server:        "svc",
+				Transport:     "streamable",
+				Endpoint:      urlA,
+				CredentialRef: "env:TOK_A",
+			},
+		})
+		if err := grants.Check(Server{Name: "svc", Transport: "streamable", URL: urlB, CredentialRef: "env:TOK_A", Enabled: true}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected tampered disabled startup to block B without re-auth, got %v", err)
+		}
+	})
+
+	t.Run("implicit_grant_allows_original_endpoint_blocks_new_endpoint_and_transport", func(t *testing.T) {
+		var grants GrantSet
+		srvA := Server{
+			Name:          "legacy",
+			Transport:     "streamable",
+			URL:           urlA,
+			CredentialRef: "env:LEGACY_TOK",
+			Enabled:       false,
+		}
+		grants.RecordServer(srvA)
+		// Enabling on the original endpoint succeeds.
+		enabledA := srvA
+		enabledA.Enabled = true
+		if err := grants.Check(enabledA); err != nil {
+			t.Fatalf("expected original endpoint A to succeed, got %v", err)
+		}
+		// Retargeting to B fails.
+		if err := grants.Check(Server{Name: "legacy", Transport: "streamable", URL: urlB, CredentialRef: "env:LEGACY_TOK", Enabled: true}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected ErrCredentialBinding when retargeting implicit grant to B, got %v", err)
+		}
+		// Changing transport on same URL fails without explicit binding.
+		if err := grants.Check(Server{Name: "legacy", Transport: "sse", URL: urlA, CredentialRef: "env:LEGACY_TOK", Enabled: true}); !errors.Is(err, ErrCredentialBinding) {
+			t.Fatalf("expected ErrCredentialBinding on transport change, got %v", err)
+		}
+	})
 }

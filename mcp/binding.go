@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -399,60 +400,230 @@ func AuthorizeEndpoint(server Server) (*EndpointScope, error) {
 	return &scope, nil
 }
 
-// CheckReplacementAuthorization enforces that a dynamic SetMCP replacement
-// cannot strip an existing CredentialBinding or retarget prior credential
-// references to a different endpoint or transport without explicit
-// re-authorization.
-func CheckReplacementAuthorization(prior *Server, next Server) error {
-	if prior == nil || !next.Enabled || !next.HasCredentials() {
+// EndpointGrant records the authorized transport, endpoint scope, and
+// credential reference(s) for a remote MCP server, decoupled from whether the
+// server is currently enabled or registered.
+type EndpointGrant struct {
+	Server        string
+	Transport     string
+	Scope         EndpointScope
+	CredentialRef string
+	HeaderRefs    map[string]string
+	Explicit      bool
+}
+
+// Clone returns a deep copy of g.
+func (g EndpointGrant) Clone() EndpointGrant {
+	if g.HeaderRefs != nil {
+		g.HeaderRefs = maps.Clone(g.HeaderRefs)
+	}
+	return g
+}
+
+func (g EndpointGrant) allowsConfiguredEndpoint(ep CanonicalEndpoint, rawURL string) bool {
+	if g.Scope.Scope == ScopePathPrefix {
+		return g.Scope.AllowRawURL(rawURL) == nil
+	}
+	return ep.Equal(g.Scope.Base)
+}
+
+func (g EndpointGrant) tokens() map[string]struct{} {
+	return credentialTokens(g.CredentialRef, g.HeaderRefs)
+}
+
+// GrantFromBinding builds an explicit EndpointGrant directly from b.
+func GrantFromBinding(b CredentialBinding) (EndpointGrant, error) {
+	if err := validateBindingSyntax(&b); err != nil {
+		return EndpointGrant{}, err
+	}
+	server := strings.TrimSpace(b.Server)
+	if server == "" {
+		return EndpointGrant{}, fmt.Errorf("%w: binding server is empty", ErrCredentialBinding)
+	}
+	transport := NormalizeTransport(b.Transport)
+	if transport != "streamable" && transport != "sse" {
+		return EndpointGrant{}, fmt.Errorf("%w: credential binding requires remote HTTP transport, got %q", ErrCredentialBinding, b.Transport)
+	}
+	ep, err := ParseEndpoint(b.Endpoint)
+	if err != nil {
+		return EndpointGrant{}, err
+	}
+	scopeName, err := normalizeScope(b.Scope, transport)
+	if err != nil {
+		return EndpointGrant{}, err
+	}
+	return EndpointGrant{
+		Server:        server,
+		Transport:     transport,
+		Scope:         EndpointScope{Base: ep, Scope: scopeName},
+		CredentialRef: strings.TrimSpace(b.CredentialRef),
+		HeaderRefs:    canonicalHeaderRefs(b.HeaderRefs),
+		Explicit:      true,
+	}, nil
+}
+
+// GrantFromServer extracts the EndpointGrant authorized by server when it is a
+// remote HTTP/SSE server carrying credentials or an explicit binding.
+func GrantFromServer(server Server) (EndpointGrant, bool, error) {
+	scope, err := AuthorizeEndpoint(server)
+	if err != nil {
+		return EndpointGrant{}, false, err
+	}
+	if scope == nil {
+		return EndpointGrant{}, false, nil
+	}
+	return EndpointGrant{
+		Server:        serverIdentity(server),
+		Transport:     EffectiveTransport(server),
+		Scope:         *scope,
+		CredentialRef: strings.TrimSpace(server.CredentialRef),
+		HeaderRefs:    canonicalHeaderRefs(server.Headers),
+		Explicit:      server.CredentialBinding != nil,
+	}, true, nil
+}
+
+// GrantSet tracks endpoint grants across server lifecycle transitions
+// (disable/re-enable, remove/re-add, replacement, and credential ref reuse)
+// independently of whether a server is currently enabled or registered.
+type GrantSet struct {
+	byServer  map[string]EndpointGrant
+	boundRefs map[string]struct{}
+}
+
+// Record stores grant for its server identity and pins all referenced
+// credential targets so they cannot later be implicitly retargeted.
+func (s *GrantSet) Record(grant EndpointGrant) {
+	if s == nil {
+		return
+	}
+	if s.byServer == nil {
+		s.byServer = make(map[string]EndpointGrant)
+	}
+	if s.boundRefs == nil {
+		s.boundRefs = make(map[string]struct{})
+	}
+	if grant.Server != "" {
+		s.byServer[grant.Server] = grant.Clone()
+	}
+	for tok := range grant.tokens() {
+		s.boundRefs[tok] = struct{}{}
+	}
+}
+
+// RecordServer seeds endpoint grant state from an initial configured server
+// regardless of whether it is enabled. When a disabled or failing server
+// carries an explicit CredentialBinding whose target URL was tampered with,
+// the binding's authorized endpoint (not the tampered URL) is pinned.
+func (s *GrantSet) RecordServer(server Server) {
+	if s == nil {
+		return
+	}
+	if grant, ok, err := GrantFromServer(server); err == nil && ok {
+		s.Record(grant)
+		return
+	}
+	if server.CredentialBinding != nil {
+		if grant, err := GrantFromBinding(*server.CredentialBinding); err == nil {
+			grant.Server = serverIdentity(server)
+			s.Record(grant)
+		}
+	}
+	if EffectiveTransport(server) != "stdio" && server.HasCredentials() {
+		if s.boundRefs == nil {
+			s.boundRefs = make(map[string]struct{})
+		}
+		for tok := range credentialTokens(server.CredentialRef, server.Headers) {
+			s.boundRefs[tok] = struct{}{}
+		}
+	}
+}
+
+// Check enforces that next cannot strip an explicit binding or implicitly
+// authorize a new endpoint/transport for a previously granted server or
+// credential reference, regardless of whether next.Enabled is true or false.
+func (s *GrantSet) Check(next Server) error {
+	if next.CredentialBinding != nil {
+		_, err := AuthorizeEndpoint(next)
+		return err
+	}
+	if !next.HasCredentials() || EffectiveTransport(next) == "stdio" {
+		return nil
+	}
+	nextEP, err := ParseEndpoint(next.URL)
+	if err != nil {
+		return err
+	}
+	if s == nil {
 		return nil
 	}
 	nextTransport := EffectiveTransport(next)
-	if nextTransport == "stdio" {
-		return nil
+	id := serverIdentity(next)
+	grant, hasServerGrant := s.byServer[id]
+	if hasServerGrant {
+		if grant.Explicit {
+			return fmt.Errorf("%w: replacement cannot drop credential_binding while keeping credentials", ErrCredentialBinding)
+		}
+		if grant.Transport != nextTransport {
+			return fmt.Errorf("%w: transport change requires explicit credential_binding re-authorization", ErrCredentialBinding)
+		}
+		if !grant.allowsConfiguredEndpoint(nextEP, next.URL) {
+			return fmt.Errorf("%w: endpoint change requires explicit credential_binding re-authorization", ErrCredentialBinding)
+		}
 	}
-	if next.CredentialBinding != nil {
-		// AuthorizeEndpoint will perform full binding validation in dialMCP.
-		return nil
+	var covered map[string]struct{}
+	if hasServerGrant {
+		covered = grant.tokens()
 	}
-	if prior.CredentialBinding != nil {
-		return fmt.Errorf("%w: replacement cannot drop credential_binding while keeping credentials", ErrCredentialBinding)
-	}
-	priorTransport := EffectiveTransport(*prior)
-	if priorTransport == "stdio" || !prior.HasCredentials() {
-		return nil
-	}
-	if !reusesCredentialRef(*prior, next) {
-		return nil
-	}
-	if priorTransport != nextTransport {
-		return fmt.Errorf("%w: transport change requires explicit credential_binding re-authorization", ErrCredentialBinding)
-	}
-	priorEP, err1 := ParseEndpoint(prior.URL)
-	nextEP, err2 := ParseEndpoint(next.URL)
-	if err1 != nil || err2 != nil || !priorEP.Equal(nextEP) {
-		return fmt.Errorf("%w: endpoint change requires explicit credential_binding re-authorization", ErrCredentialBinding)
+	for tok := range credentialTokens(next.CredentialRef, next.Headers) {
+		if _, ok := covered[tok]; ok {
+			continue
+		}
+		if _, bound := s.boundRefs[tok]; bound {
+			return fmt.Errorf("%w: credential reference is already bound; explicit credential_binding re-authorization required", ErrCredentialBinding)
+		}
 	}
 	return nil
 }
 
-func reusesCredentialRef(prior, next Server) bool {
-	if p := strings.TrimSpace(prior.CredentialRef); p != "" && p == strings.TrimSpace(next.CredentialRef) {
-		return true
+// CheckReplacementAuthorization enforces that a dynamic SetMCP replacement
+// cannot strip an existing CredentialBinding or retarget prior credential
+// references to a different endpoint or transport without explicit
+// re-authorization, regardless of whether next is enabled.
+func CheckReplacementAuthorization(prior *Server, next Server) error {
+	var grants GrantSet
+	if prior != nil {
+		grants.RecordServer(*prior)
 	}
-	priorHeaders := canonicalHeaderRefs(prior.Headers)
-	nextHeaders := canonicalHeaderRefs(next.Headers)
-	if len(priorHeaders) == 0 || len(nextHeaders) == 0 {
-		return false
+	return grants.Check(next)
+}
+
+func credentialTokens(credRef string, headers map[string]string) map[string]struct{} {
+	out := map[string]struct{}{}
+	addRefTokens(out, credRef)
+	for _, v := range headers {
+		addRefTokens(out, v)
 	}
-	priorVals := make(map[string]struct{}, len(priorHeaders))
-	for _, v := range priorHeaders {
-		priorVals[v] = struct{}{}
+	return out
+}
+
+func addRefTokens(out map[string]struct{}, raw string) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return
 	}
-	for _, v := range nextHeaders {
-		if _, ok := priorVals[v]; ok {
-			return true
+	switch {
+	case strings.HasPrefix(ref, "env:") && len(ref) > len("env:"):
+		out["env:"+strings.TrimPrefix(ref, "env:")] = struct{}{}
+	case strings.HasPrefix(ref, "file:") && len(ref) > len("file:"):
+		out["file:"+filepath.Clean(strings.TrimPrefix(ref, "file:"))] = struct{}{}
+	default:
+		matches := interpolation.FindAllStringSubmatch(ref, -1)
+		if len(matches) == 0 {
+			out[ref] = struct{}{}
+			return
+		}
+		for _, m := range matches {
+			out["env:"+m[1]] = struct{}{}
 		}
 	}
-	return false
 }
