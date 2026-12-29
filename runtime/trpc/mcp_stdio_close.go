@@ -3,57 +3,61 @@ package trpcruntime
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	trpcmcp "trpc.group/trpc-go/trpc-agent-go/tool/mcp"
 )
 
-// mcpToolSet is the minimal interface satisfied by upstream *trpcmcp.ToolSet
-// and the thin Windows stdio adapter around trpc-mcp-go's StdioClient.
+// Temporary Windows stdio MCP compatibility layer pinned to
+// trpc-agent-go@v1.13.0 + trpc-mcp-go@v0.0.21.
+//
+// Why this exists (verified in upstream module sources):
+//  1. trpc-agent-go@v1.13.0/tool/mcp.ToolSet keeps sessionManager and client
+//     unexported with no connector hook, no process getter, and no CleanEnv
+//     option for stdio.
+//  2. trpc-mcp-go@v0.0.21/transport_stdio.go:
+//     - prepends os.Environ() unconditionally in startProcess() when Env != nil
+//       (and leaves cmd.Env nil when Env is empty),
+//     - cancels cmd's context before closing stdin/stdout/stderr (racing with
+//       cmd.Wait()'s automatic pipe close -> "file already closed"), and
+//     - calls cmd.Process.Kill() after <-t.done has already reaped the process
+//       (returning "invalid argument" on Windows) and drops wrapping via "%v".
+//
+// Removal condition:
+//   Once an upstream tagged release of trpc-mcp-go fixes post-Wait Kill /
+//   pipe-close in transport_stdio.go and trpc-agent-go/tool/mcp exposes
+//   CleanEnv for stdio, remove mcp_stdio_close.go, mcp_stdio_other.go, and
+//   mcp_stdio_windows.go and route Windows stdio directly through
+//   trpcmcp.NewMCPToolSet.
+
 type mcpToolSet interface {
 	tool.ToolSet
 	Init(context.Context) error
 }
 
-// upstreamWindowsPostWaitKillCloseErr is the exact error string returned by
-// trpc-mcp-go@v0.0.21 transport_stdio.go when its close() waits on <-t.done
-// (after cmd.Wait has already finished and released the Windows process handle)
-// and then unconditionally invokes cmd.Process.Kill().
 const upstreamWindowsPostWaitKillCloseErr = "close errors: [failed to clean process group: invalid argument]"
 
-// stdioProcessExitProof records OS-verified lifecycle evidence for a tracked
-// stdio child process handle acquired while the process was live.
+// stdioProcessExitProof records OS-verified identity and exit evidence for a
+// Windows stdio child handle acquired only after Initialize succeeded.
 type stdioProcessExitProof struct {
-	Tracked  bool
-	Exited   bool
-	ExitCode uint32
+	Tracked          bool
+	IdentityVerified bool
+	Exited           bool
+	ExitCode         uint32
 }
 
-// windowsPostWaitCloseTokenRe strictly matches the inner "[...]" slice printed
-// by trpc-mcp-go@v0.0.21 transport_stdio.go ("close errors: %v") when EVERY
-// collected error is solely a post-Wait artifact caused by upstream cancelling
-// cmd's context before closing pipes and unconditionally calling Process.Kill()
-// after <-t.done has already reaped the process:
-//   - "failed to close (stdin|stdout|stderr): close <pipe>: file already closed"
-//     (cmd.Wait() closes StdoutPipe/StderrPipe/StdinPipe before transport.close())
-//   - "failed to clean process group: invalid argument"
-//     (cmd.Process.Kill() after cmd.Wait() released the Windows process handle)
-var windowsPostWaitCloseTokenRe = regexp.MustCompile(
-	`^(?:failed to close (?:stdin|stdout|stderr): close [^:\[\]]+: file already closed|failed to clean process group: invalid argument)(?: (?:failed to close (?:stdin|stdout|stderr): close [^:\[\]]+: file already closed|failed to clean process group: invalid argument))*$`,
-)
-
-// classifyWindowsStdioCloseError treats upstream trpc-mcp-go post-Wait close
-// artifacts on Windows as benign ONLY when production code holds real OS
-// process-handle proof that the tracked child process has already exited AND
-// every item in "close errors: [...]" is strictly a post-Wait artifact.
-// In all other cases it returns err unchanged (fail closed).
+// classifyWindowsStdioCloseError treats known trpc-mcp-go@v0.0.21 post-Wait
+// close artifacts on Windows as benign ONLY when production code holds a
+// kernel handle whose identity (creation window + executable image) was
+// verified after Initialize succeeded, the OS confirms that exact process
+// exited, AND every token in "close errors: [...]" is strictly one of the
+// known post-Wait artifacts. Any other error or unverified handle fails closed.
 func classifyWindowsStdioCloseError(err error, proof stdioProcessExitProof) error {
 	if err == nil {
 		return nil
 	}
-	if !proof.Tracked || !proof.Exited {
+	if !proof.Tracked || !proof.IdentityVerified || !proof.Exited {
 		return err
 	}
 	msg := err.Error()
@@ -61,11 +65,68 @@ func classifyWindowsStdioCloseError(err error, proof stdioProcessExitProof) erro
 	if !strings.HasPrefix(msg, prefix) || !strings.HasSuffix(msg, "]") {
 		return err
 	}
-	inner := msg[len(prefix) : len(msg)-1]
-	if !windowsPostWaitCloseTokenRe.MatchString(inner) {
+	if !isStrictUpstreamPostWaitCloseTokens(msg[len(prefix) : len(msg)-1]) {
 		return err
 	}
 	return nil
+}
+
+func isStrictUpstreamPostWaitCloseTokens(inner string) bool {
+	if inner == "" {
+		return false
+	}
+	const killToken = "failed to clean process group: invalid argument"
+	rest := inner
+	matched := 0
+	for rest != "" {
+		if matched > 0 {
+			if rest[0] != ' ' {
+				return false
+			}
+			rest = rest[1:]
+		}
+		if strings.HasPrefix(rest, killToken) {
+			rest = rest[len(killToken):]
+			matched++
+			continue
+		}
+		if next, ok := consumeClosedStdioPipeToken(rest); ok {
+			rest = next
+			matched++
+			continue
+		}
+		return false
+	}
+	return matched > 0
+}
+
+// consumeClosedStdioPipeToken matches Go's exact os.(*File).Close() message
+// when cmd.Wait() already closed an os/exec pipe before transport_stdio.go
+// closes it: "failed to close (stdin|stdout|stderr): close |<digits>: file already closed".
+func consumeClosedStdioPipeToken(s string) (string, bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "failed to close stdin: close |"):
+		rest = s[len("failed to close stdin: close |"):]
+	case strings.HasPrefix(s, "failed to close stdout: close |"):
+		rest = s[len("failed to close stdout: close |"):]
+	case strings.HasPrefix(s, "failed to close stderr: close |"):
+		rest = s[len("failed to close stderr: close |"):]
+	default:
+		return "", false
+	}
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return "", false
+	}
+	const suffix = ": file already closed"
+	if !strings.HasPrefix(rest[i:], suffix) {
+		return "", false
+	}
+	return rest[i+len(suffix):], true
 }
 
 var windowsCoreStdioEnv = map[string]struct{}{
@@ -82,15 +143,19 @@ var windowsCoreStdioEnv = map[string]struct{}{
 	"SYSTEMDRIVE": {},
 }
 
-// minimalStdioEnvWindows builds a ConnectionConfig.Env map for Windows stdio
-// MCP servers. Upstream trpc-mcp-go prepends os.Environ() whenever Env is
-// non-empty and leaves cmd.Env nil when Env is empty. Go's os/exec
-// dedupEnvCase(caseInsensitive=true) keeps the last entry for each key before
-// calling CreateProcessW, so explicitly mapping every non-allowlisted host env
-// key to "" scrubs its secret value before the child process is created.
+// minimalStdioEnvWindows builds a ConnectionConfig.Env override map for Windows
+// stdio MCP servers. Because upstream trpc-mcp-go prepends os.Environ() in
+// startProcess() whenever Env is non-empty, mapping every non-allowlisted host
+// key to "" relies on Go's os/exec dedupEnvCase(caseInsensitive=true) to drop
+// those host values before CreateProcessW.
+//
+// Residual boundary: any env variable newly added concurrently via os.Setenv
+// between this snapshot and upstream startProcess()'s os.Environ() read cannot
+// be scrubbed by this temporary layer; true zero-inheritance requires upstream
+// CleanEnv support.
 func minimalStdioEnvWindows(hostEnv []string, allow map[string]string) map[string]string {
 	out := make(map[string]string)
-	seenKey := make(map[string]string) // UPPER -> actual key stored in out
+	seenKey := make(map[string]string)
 
 	setCaseInsensitive := func(key, val string) {
 		upper := strings.ToUpper(key)
@@ -113,7 +178,6 @@ func minimalStdioEnvWindows(hostEnv []string, allow map[string]string) map[strin
 	for _, kv := range hostEnv {
 		idx := strings.IndexByte(kv, '=')
 		if idx <= 0 {
-			// Skip malformed entries and Windows per-drive pseudo-vars (=C:=...).
 			continue
 		}
 		key := kv[:idx]
@@ -150,78 +214,58 @@ func newMCPToolSetForConfig(cfg trpcmcp.ConnectionConfig, options ...trpcmcp.Too
 	return trpcmcp.NewMCPToolSet(cfg, options...)
 }
 
+// convertMCPSchemaToToolSchema reuses tool.Schema's own JSON tags via stdlib
+// json.Unmarshal, normalizing only JSON Schema array "type" fields into "anyOf"
+// to match trpc-agent-go/tool/mcp/utils.go.
 func convertMCPSchemaToToolSchema(mcpSchema any) *tool.Schema {
 	if mcpSchema == nil {
 		return nil
 	}
-	schemaBytes, err := json.Marshal(mcpSchema)
+	raw, err := json.Marshal(mcpSchema)
 	if err != nil {
 		return &tool.Schema{Type: "object"}
 	}
-	var schemaMap map[string]any
-	if err := json.Unmarshal(schemaBytes, &schemaMap); err != nil {
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
 		return &tool.Schema{Type: "object"}
 	}
-	return decodeToolSchemaMap(schemaMap)
+	normalizeSchemaTypeArrays(generic)
+	normalized, err := json.Marshal(generic)
+	if err != nil {
+		return &tool.Schema{Type: "object"}
+	}
+	var out tool.Schema
+	if err := json.Unmarshal(normalized, &out); err != nil {
+		return &tool.Schema{Type: "object"}
+	}
+	return &out
 }
 
-func decodeToolSchemaMap(schemaMap map[string]any) *tool.Schema {
-	schema := &tool.Schema{}
-	switch typed := schemaMap["type"].(type) {
-	case string:
-		schema.Type = typed
-	case []any:
-		for _, value := range typed {
-			if name, ok := value.(string); ok {
-				schema.AnyOf = append(schema.AnyOf, &tool.Schema{Type: name})
+func normalizeSchemaTypeArrays(v any) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	if arr, ok := m["type"].([]any); ok {
+		anyOf := make([]map[string]any, 0, len(arr))
+		for _, elem := range arr {
+			if s, ok := elem.(string); ok {
+				anyOf = append(anyOf, map[string]any{"type": s})
+			}
+		}
+		delete(m, "type")
+		if len(anyOf) > 0 {
+			m["anyOf"] = anyOf
+		}
+	}
+	for _, key := range []string{"properties", "$defs"} {
+		if sub, ok := m[key].(map[string]any); ok {
+			for _, child := range sub {
+				normalizeSchemaTypeArrays(child)
 			}
 		}
 	}
-	if desc, ok := schemaMap["description"].(string); ok {
-		schema.Description = desc
+	if items, ok := m["items"]; ok {
+		normalizeSchemaTypeArrays(items)
 	}
-	if pattern, ok := schemaMap["pattern"].(string); ok {
-		schema.Pattern = pattern
-	}
-	if def, exists := schemaMap["default"]; exists {
-		schema.Default = def
-	}
-	if enumArr, ok := schemaMap["enum"].([]any); ok {
-		schema.Enum = enumArr
-	}
-	if props, ok := schemaMap["properties"].(map[string]any); ok {
-		schema.Properties = make(map[string]*tool.Schema, len(props))
-		for name, raw := range props {
-			if propMap, ok := raw.(map[string]any); ok {
-				schema.Properties[name] = decodeToolSchemaMap(propMap)
-			}
-		}
-	}
-	if reqs, ok := schemaMap["required"].([]any); ok {
-		required := make([]string, 0, len(reqs))
-		for _, raw := range reqs {
-			if s, ok := raw.(string); ok {
-				required = append(required, s)
-			}
-		}
-		schema.Required = required
-	}
-	if itemsMap, ok := schemaMap["items"].(map[string]any); ok {
-		schema.Items = decodeToolSchemaMap(itemsMap)
-	}
-	if addProps, exists := schemaMap["additionalProperties"]; exists {
-		schema.AdditionalProperties = addProps
-	}
-	if ref, ok := schemaMap["$ref"].(string); ok {
-		schema.Ref = ref
-	}
-	if defs, ok := schemaMap["$defs"].(map[string]any); ok {
-		schema.Defs = make(map[string]*tool.Schema, len(defs))
-		for name, raw := range defs {
-			if defMap, ok := raw.(map[string]any); ok {
-				schema.Defs[name] = decodeToolSchemaMap(defMap)
-			}
-		}
-	}
-	return schema
 }

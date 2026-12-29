@@ -95,36 +95,49 @@ func TestMinimalStdioEnvWindows(t *testing.T) {
 func TestClassifyWindowsStdioCloseError(t *testing.T) {
 	postWaitKillErr := errors.New(upstreamWindowsPostWaitKillCloseErr)
 	postWaitStderrAndKillErr := errors.New("close errors: [failed to close stderr: close |0: file already closed failed to clean process group: invalid argument]")
+	postWaitAllPipesAndKillErr := errors.New("close errors: [failed to close stdin: close |1: file already closed failed to close stdout: close |0: file already closed failed to close stderr: close |0: file already closed failed to clean process group: invalid argument]")
 	pipeAndKillErr := errors.New("close errors: [failed to close stdin: broken pipe failed to clean process group: invalid argument]")
+	badPipeNameErr := errors.New("close errors: [failed to close stderr: close foo: file already closed failed to clean process group: invalid argument]")
 	forceKillErr := errors.New("close errors: [failed to kill process: invalid argument]")
 	otherErr := errors.New("close errors: [process did not exit after kill]")
+
+	verifiedExited := stdioProcessExitProof{Tracked: true, IdentityVerified: true, Exited: true, ExitCode: 0}
 
 	if err := classifyWindowsStdioCloseError(nil, stdioProcessExitProof{}); err != nil {
 		t.Fatalf("nil err returned %v", err)
 	}
-	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: false, Exited: true}); err == nil {
+	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: false, IdentityVerified: true, Exited: true}); err == nil {
 		t.Fatal("untracked handle must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: true, Exited: false}); err == nil {
+	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: true, IdentityVerified: false, Exited: true}); err == nil {
+		t.Fatal("unverified process identity must fail closed")
+	}
+	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: true, IdentityVerified: true, Exited: false}); err == nil {
 		t.Fatal("still-running process must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(postWaitStderrAndKillErr, stdioProcessExitProof{Tracked: true, Exited: false}); err == nil {
+	if err := classifyWindowsStdioCloseError(postWaitStderrAndKillErr, stdioProcessExitProof{Tracked: true, IdentityVerified: true, Exited: false}); err == nil {
 		t.Fatal("still-running process with stderr+kill error must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(pipeAndKillErr, stdioProcessExitProof{Tracked: true, Exited: true}); err == nil {
+	if err := classifyWindowsStdioCloseError(pipeAndKillErr, verifiedExited); err == nil {
 		t.Fatal("multi-error close with broken pipe must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(forceKillErr, stdioProcessExitProof{Tracked: true, Exited: true}); err == nil {
+	if err := classifyWindowsStdioCloseError(badPipeNameErr, verifiedExited); err == nil {
+		t.Fatal("unexpected non-pipe descriptor error must fail closed")
+	}
+	if err := classifyWindowsStdioCloseError(forceKillErr, verifiedExited); err == nil {
 		t.Fatal("force-kill branch error must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(otherErr, stdioProcessExitProof{Tracked: true, Exited: true}); err == nil {
+	if err := classifyWindowsStdioCloseError(otherErr, verifiedExited); err == nil {
 		t.Fatal("non-matching error must fail closed")
 	}
-	if err := classifyWindowsStdioCloseError(postWaitKillErr, stdioProcessExitProof{Tracked: true, Exited: true, ExitCode: 0}); err != nil {
+	if err := classifyWindowsStdioCloseError(postWaitKillErr, verifiedExited); err != nil {
 		t.Fatalf("kernel-verified exited process with exact post-Wait Kill error should return nil, got %v", err)
 	}
-	if err := classifyWindowsStdioCloseError(postWaitStderrAndKillErr, stdioProcessExitProof{Tracked: true, Exited: true, ExitCode: 0}); err != nil {
+	if err := classifyWindowsStdioCloseError(postWaitStderrAndKillErr, verifiedExited); err != nil {
 		t.Fatalf("kernel-verified exited process with post-Wait already-closed pipe + Kill error should return nil, got %v", err)
+	}
+	if err := classifyWindowsStdioCloseError(postWaitAllPipesAndKillErr, verifiedExited); err != nil {
+		t.Fatalf("kernel-verified exited process with all post-Wait pipes + Kill error should return nil, got %v", err)
 	}
 }
 

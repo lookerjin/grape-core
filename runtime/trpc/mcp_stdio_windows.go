@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -15,38 +19,30 @@ import (
 	mcpclient "trpc.group/trpc-go/trpc-mcp-go"
 )
 
-// windowsStdioToolSet is a thin Windows-only adapter around upstream
-// trpc-mcp-go's StdioClient. It pins a real Windows kernel process HANDLE while
-// the child process is live so Close() can verify with OS-level exit evidence
-// whether an upstream trpc-mcp-go post-Wait Kill error is strictly benign.
+// windowsStdioToolSet is a temporary Windows-only stdio adapter around upstream
+// trpc-mcp-go's StdioClient (see mcp_stdio_close.go for rationale and removal
+// condition). It pins and identity-verifies a kernel process HANDLE only after
+// Initialize succeeds, and closes fail-closed whenever identity or exit cannot
+// be proven.
 type windowsStdioToolSet struct {
 	name string
 	cfg  trpcmcp.ConnectionConfig
 
-	mu         sync.RWMutex
-	client     *mcpclient.StdioClient
-	procHandle windows.Handle
-	tools      []tool.Tool
+	mu               sync.RWMutex
+	client           *mcpclient.StdioClient
+	procHandle       windows.Handle
+	identityVerified bool
+	tools            []tool.Tool
 }
 
 func newStdioMCPToolSet(cfg trpcmcp.ConnectionConfig, options ...trpcmcp.ToolSetOption) mcpToolSet {
-	// Extract the configured toolset name via upstream NewMCPToolSet so option
-	// handling stays aligned with trpc-agent-go/tool/mcp.
 	probe := trpcmcp.NewMCPToolSet(cfg, options...)
 	cfg.Env = maps.Clone(cfg.Env)
-	return &windowsStdioToolSet{
-		name: probe.Name(),
-		cfg:  cfg,
-	}
+	return &windowsStdioToolSet{name: probe.Name(), cfg: cfg}
 }
 
-func (s *windowsStdioToolSet) Name() string {
-	return s.name
-}
-
-func (s *windowsStdioToolSet) Description() string {
-	return s.cfg.Description
-}
+func (s *windowsStdioToolSet) Name() string        { return s.name }
+func (s *windowsStdioToolSet) Description() string { return s.cfg.Description }
 
 func (s *windowsStdioToolSet) Tools(context.Context) []tool.Tool {
 	s.mu.RLock()
@@ -77,16 +73,17 @@ func (s *windowsStdioToolSet) Init(ctx context.Context) error {
 	}
 	s.client = client
 
+	launchStart := time.Now()
 	initCtx, cancelInit := s.withTimeout(ctx)
 	_, initErr := client.Initialize(initCtx, &mcpclient.InitializeRequest{})
 	cancelInit()
-	// Pin the kernel process handle immediately while the child is live (or
-	// immediately after startProcess if Initialize timed out) to prevent PID
-	// reuse from confounding exit verification on Close().
-	s.trackProcessLocked(client.GetProcessID())
+	launchEnd := time.Now()
 	if initErr != nil {
+		// Do not open or trust a PID handle when Initialize failed: the child
+		// may have exited early and had its PID reused. Close fails closed.
 		return fmt.Errorf("failed to initialize MCP tool set %q: failed to connect to MCP server: failed to initialize MCP session: %w", s.name, initErr)
 	}
+	s.trackVerifiedProcessLocked(client.GetProcessID(), launchStart, launchEnd)
 
 	listCtx, cancelList := s.withTimeout(ctx)
 	listResp, listErr := client.ListTools(listCtx, &mcpclient.ListToolsRequest{})
@@ -97,20 +94,76 @@ func (s *windowsStdioToolSet) Init(ctx context.Context) error {
 
 	tools := make([]tool.Tool, 0, len(listResp.Tools))
 	for _, mt := range listResp.Tools {
-		tools = append(tools, newWindowsStdioTool(s, mt))
+		tools = append(tools, &windowsStdioTool{
+			set:          s,
+			mcpToolRef:   mt,
+			inputSchema:  convertMCPSchemaToToolSchema(mt.InputSchema),
+			outputSchema: convertMCPSchemaToToolSchema(mt.OutputSchema),
+		})
 	}
 	s.tools = tools
 	return nil
 }
 
-func (s *windowsStdioToolSet) trackProcessLocked(pid int) {
+func (s *windowsStdioToolSet) trackVerifiedProcessLocked(pid int, launchStart, launchEnd time.Time) {
 	if pid <= 0 || (s.procHandle != 0 && s.procHandle != windows.InvalidHandle) {
 		return
 	}
-	const access = windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION
-	if h, err := windows.OpenProcess(access, false, uint32(pid)); err == nil && h != 0 && h != windows.InvalidHandle {
-		s.procHandle = h
+	wantExe, ok := resolveExpectedExecutable(s.cfg.Command)
+	if !ok {
+		return
 	}
+	const access = windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION
+	h, err := windows.OpenProcess(access, false, uint32(pid))
+	if err != nil || h == 0 || h == windows.InvalidHandle {
+		return
+	}
+	if !verifyWindowsProcessIdentity(h, wantExe, launchStart, launchEnd) {
+		_ = windows.CloseHandle(h)
+		return
+	}
+	s.procHandle = h
+	s.identityVerified = true
+}
+
+func resolveExpectedExecutable(command string) (string, bool) {
+	if strings.TrimSpace(command) == "" {
+		return "", false
+	}
+	resolved, err := exec.LookPath(command)
+	if err != nil {
+		resolved = command
+	}
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", false
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = eval
+	}
+	return filepath.Clean(abs), true
+}
+
+func verifyWindowsProcessIdentity(h windows.Handle, wantExe string, launchStart, launchEnd time.Time) bool {
+	var creation, exitTime, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exitTime, &kernel, &user); err != nil {
+		return false
+	}
+	createdAt := time.Unix(0, creation.Nanoseconds())
+	const skew = 2 * time.Second
+	if createdAt.Before(launchStart.Add(-skew)) || createdAt.After(launchEnd.Add(skew)) {
+		return false
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil || size == 0 {
+		return false
+	}
+	actual := windows.UTF16ToString(buf[:size])
+	if eval, err := filepath.EvalSymlinks(actual); err == nil {
+		actual = eval
+	}
+	return strings.EqualFold(filepath.Clean(actual), wantExe)
 }
 
 func (s *windowsStdioToolSet) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -126,8 +179,10 @@ func (s *windowsStdioToolSet) Close() error {
 	s.mu.Lock()
 	client := s.client
 	h := s.procHandle
+	verified := s.identityVerified
 	s.client = nil
 	s.procHandle = 0
+	s.identityVerified = false
 	s.mu.Unlock()
 
 	if h != 0 && h != windows.InvalidHandle {
@@ -140,15 +195,15 @@ func (s *windowsStdioToolSet) Close() error {
 	if err == nil {
 		return nil
 	}
-	proof := inspectWindowsProcessExit(h)
-	if cleaned := classifyWindowsStdioCloseError(err, proof); cleaned == nil {
+	proof := inspectWindowsProcessExit(h, verified)
+	if classifyWindowsStdioCloseError(err, proof) == nil {
 		return nil
 	}
 	return fmt.Errorf("failed to close MCP session: failed to close MCP client: %w", err)
 }
 
-func inspectWindowsProcessExit(h windows.Handle) stdioProcessExitProof {
-	if h == 0 || h == windows.InvalidHandle {
+func inspectWindowsProcessExit(h windows.Handle, identityVerified bool) stdioProcessExitProof {
+	if h == 0 || h == windows.InvalidHandle || !identityVerified {
 		return stdioProcessExitProof{}
 	}
 	const stillActive = 259 // Win32 STILL_ACTIVE
@@ -157,9 +212,10 @@ func inspectWindowsProcessExit(h windows.Handle) stdioProcessExitProof {
 	codeErr := windows.GetExitCodeProcess(h, &code)
 	exited := waitErr == nil && waitRes == windows.WAIT_OBJECT_0 && codeErr == nil && code != stillActive
 	return stdioProcessExitProof{
-		Tracked:  true,
-		Exited:   exited,
-		ExitCode: code,
+		Tracked:          true,
+		IdentityVerified: true,
+		Exited:           exited,
+		ExitCode:         code,
 	}
 }
 
@@ -206,18 +262,9 @@ func (r *windowsMCPToolResult) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(r.Content)
 }
-
-func (r *windowsMCPToolResult) GetMeta() map[string]any {
-	return r.Meta
-}
-
-func (r *windowsMCPToolResult) GetCallbackResult() any {
-	return r.Content
-}
-
-func (r *windowsMCPToolResult) RetryResultError() bool {
-	return r.IsError
-}
+func (r *windowsMCPToolResult) GetMeta() map[string]any  { return r.Meta }
+func (r *windowsMCPToolResult) GetCallbackResult() any   { return r.Content }
+func (r *windowsMCPToolResult) RetryResultError() bool   { return r.IsError }
 
 type windowsStdioTool struct {
 	set          *windowsStdioToolSet
@@ -230,15 +277,6 @@ var (
 	_ tool.CallableTool     = (*windowsStdioTool)(nil)
 	_ tool.MetadataProvider = (*windowsStdioTool)(nil)
 )
-
-func newWindowsStdioTool(set *windowsStdioToolSet, mt mcpclient.Tool) *windowsStdioTool {
-	return &windowsStdioTool{
-		set:          set,
-		mcpToolRef:   mt,
-		inputSchema:  convertMCPSchemaToToolSchema(mt.InputSchema),
-		outputSchema: convertMCPSchemaToToolSchema(mt.OutputSchema),
-	}
-}
 
 func (t *windowsStdioTool) Declaration() *tool.Declaration {
 	return &tool.Declaration{
