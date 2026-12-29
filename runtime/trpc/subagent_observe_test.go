@@ -16,6 +16,7 @@ import (
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
 
@@ -1061,4 +1062,468 @@ func TestObserveSubagentPreservesParentEventSequenceAndRaceSafety(t *testing.T) 
 	if !slices.Equal(baseline, observed) {
 		t.Fatalf("parent event sequence changed with observers:\nbaseline=%v\nobserved=%v", baseline, observed)
 	}
+}
+
+func TestObserveSubagentCombinedWithParallelConcurrencyMeteringAndBudget(t *testing.T) {
+	t.Run("parallel_read_siblings_observation_and_metering", func(t *testing.T) {
+		const secret = "sk-combined-secret-4242"
+		t.Setenv("GRAPE_COMBINED_KEY", secret)
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.Model.APIKeyEnv = "GRAPE_COMBINED_KEY"
+
+		var active, maxSeen, arrived atomic.Int32
+		bothInside := make(chan struct{})
+		releaseTools := make(chan struct{})
+		var closeOnce sync.Once
+
+		makeReader := func(name string) tool.Tool {
+			return function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+				done := recordMax(&active, &maxSeen)
+				defer done()
+				if arrived.Add(1) == 2 {
+					closeOnce.Do(func() { close(bothInside) })
+				}
+				select {
+				case <-bothInside:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				select {
+				case <-releaseTools:
+					return "RAW_READ_BODY_" + name + "_" + secret, nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}, function.WithName("read_"+name), function.WithDescription("read "+name))
+		}
+
+		var metaMu sync.Mutex
+		metasByAgent := map[string][]*modelCallMeta{}
+		recordMeta := func(agentKey string, ctx context.Context) {
+			metaMu.Lock()
+			metasByAgent[agentKey] = append(metasByAgent[agentKey], modelCallFrom(ctx))
+			metaMu.Unlock()
+		}
+
+		makeChildModel := func(agentName, toolName, returnedModel string) model.Model {
+			return mockmodel.New("sel-"+agentName, func(ctx context.Context, req *model.Request) (*model.Response, error) {
+				recordMeta(agentName, ctx)
+				if hasToolMessage(req) {
+					return &model.Response{
+						Model:   returnedModel,
+						Choices: []model.Choice{{Message: model.NewAssistantMessage("summary-" + agentName + "-" + secret)}},
+						Usage: &model.Usage{
+							PromptTokens: 12, CompletionTokens: 6, TotalTokens: 18,
+							PromptTokensDetails:   model.PromptTokensDetails{CacheReadTokens: 4},
+							PromptCacheAccounting: model.PromptCacheAccountingExclusive,
+						},
+					}, nil
+				}
+				return &model.Response{
+					Model: returnedModel,
+					Choices: []model.Choice{{
+						Message: model.Message{
+							Role:      model.RoleAssistant,
+							ToolCalls: []model.ToolCall{makeToolCall("inner-"+toolName, toolName, `{}`)},
+						},
+					}},
+					Usage: &model.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+				}, nil
+			})
+		}
+
+		parentModel := mockmodel.New("parent-sel", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			recordMeta("grape", ctx)
+			if hasToolMessage(req) {
+				return &model.Response{
+					ID:      "p-final",
+					Model:   "parent-real",
+					Choices: []model.Choice{{Message: model.NewAssistantMessage("combined-done")}},
+					Usage:   &model.Usage{PromptTokens: 30, CompletionTokens: 10, TotalTokens: 40},
+				}, nil
+			}
+			return &model.Response{
+				ID:    "p-first",
+				Model: "parent-real",
+				Choices: []model.Choice{{
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{
+							makeToolCall("call-ra", "reader_a", `{"request":"a"}`),
+							makeToolCall("call-rb", "reader_b", `{"request":"b"}`),
+						},
+					},
+				}},
+				Usage: &model.Usage{PromptTokens: 20, CompletionTokens: 8, TotalTokens: 28},
+			}, nil
+		})
+
+		rt, err := New(Options{
+			Config: &cfg, Model: parentModel, DataDir: t.TempDir(),
+			Subagents: []SubagentSpec{
+				{Name: "reader_a", Model: makeChildModel("reader_a", "read_a", "reader-a-real"), ToolSpecs: []ToolSpec{{Tool: makeReader("a"), Kind: "read"}}},
+				{Name: "reader_b", Model: makeChildModel("reader_b", "read_b", "reader-b-real"), ToolSpecs: []ToolSpec{{Tool: makeReader("b"), Kind: "read"}}},
+			},
+			SubagentConcurrency: tool.ConcurrencyConfig{
+				Groups: []tool.ConcurrencyGroup{
+					{ToolNames: []string{"reader_a", "reader_b"}, Limit: 2},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		h, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "combined-par-obs", Message: "go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-bothInside:
+		case <-ctx.Done():
+			t.Fatal("parallel siblings never overlapped")
+		}
+
+		ins := h.(agent.RunInspector)
+		calls := ins.Subagents()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 concurrent children, got %+v", calls)
+		}
+		byAgent := map[string]agent.SubagentCall{}
+		for _, c := range calls {
+			byAgent[c.AgentID] = c
+		}
+		subA, err := ins.ObserveSubagent(byAgent["reader_a"].InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subA.Close()
+		subB, err := ins.ObserveSubagent(byAgent["reader_b"].InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subB.Close()
+
+		close(releaseTools)
+
+		var updatesA, updatesB []agent.SubagentUpdate
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); updatesA = drainSubagentUpdates(t, subA) }()
+		go func() { defer wg.Done(); updatesB = drainSubagentUpdates(t, subB) }()
+
+		events := collect(t, h)
+		wg.Wait()
+
+		if h.Status().Status != "completed" {
+			t.Fatalf("status=%+v %s", h.Status(), eventBlob(events))
+		}
+		if maxSeen.Load() != 2 {
+			t.Fatalf("expected overlap=2, got %d", maxSeen.Load())
+		}
+
+		termA := assertUniqueTerminal(t, updatesA, agent.SubagentUpdateCompleted, byAgent["reader_a"].InvocationID)
+		termB := assertUniqueTerminal(t, updatesB, agent.SubagentUpdateCompleted, byAgent["reader_b"].InvocationID)
+		if termA.Result != "summary-reader_a-***" || termB.Result != "summary-reader_b-***" {
+			t.Fatalf("redacted results mismatch: A=%q B=%q", termA.Result, termB.Result)
+		}
+		for _, list := range [][]agent.SubagentUpdate{updatesA, updatesB} {
+			for _, u := range list {
+				raw, _ := json.Marshal(u)
+				if strings.Contains(string(raw), secret) || strings.Contains(string(raw), "RAW_READ_BODY_") {
+					t.Fatalf("leaked body or secret in combined update: %s", string(raw))
+				}
+			}
+		}
+
+		// Verify #29 per-model-call identity across parent + parallel children.
+		metaMu.Lock()
+		allMetas := append([]*modelCallMeta{}, metasByAgent["grape"]...)
+		allMetas = append(allMetas, metasByAgent["reader_a"]...)
+		allMetas = append(allMetas, metasByAgent["reader_b"]...)
+		aMetas := slices.Clone(metasByAgent["reader_a"])
+		bMetas := slices.Clone(metasByAgent["reader_b"])
+		metaMu.Unlock()
+		if len(allMetas) != 6 {
+			t.Fatalf("expected 6 distinct model calls (2 parent + 2 reader_a + 2 reader_b), got %d", len(allMetas))
+		}
+		seenCallIDs := map[string]struct{}{}
+		for _, m := range allMetas {
+			if m == nil || m.callID == "" {
+				t.Fatalf("nil or empty modelCallMeta: %+v", m)
+			}
+			if _, dup := seenCallIDs[m.callID]; dup {
+				t.Fatalf("duplicate modelCallMeta.callID: %q", m.callID)
+			}
+			seenCallIDs[m.callID] = struct{}{}
+		}
+		if _, _, mdlA := aMetas[len(aMetas)-1].resolve(nil); mdlA != "reader-a-real" {
+			t.Fatalf("reader_a returned model=%q want reader-a-real", mdlA)
+		}
+		if _, _, mdlB := bMetas[len(bMetas)-1].resolve(nil); mdlB != "reader-b-real" {
+			t.Fatalf("reader_b returned model=%q want reader-b-real", mdlB)
+		}
+
+		// Verify parent single-reader Events() preserves #29 Usage + ModelCallID and tool pairs.
+		assertToolPairs(t, events, []string{"call-ra", "call-rb"})
+		usages := collectUsageEvents(events)
+		if len(usages) != 2 || usages[0].Usage.CallID == "" || usages[1].Usage.CallID == "" || usages[0].Usage.CallID == usages[1].Usage.CallID {
+			t.Fatalf("parent usage events mismatch: %+v", usages)
+		}
+		if usages[0].Usage.Model != "parent-real" || usages[1].Usage.Model != "parent-real" {
+			t.Fatalf("parent usage returned models: %+v %+v", usages[0].Usage, usages[1].Usage)
+		}
+	})
+
+	t.Run("parallel_mixed_write_approval_cancel_and_observation", func(t *testing.T) {
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.Approvals.Required = true
+
+		var arrived atomic.Int32
+		bothReaders := make(chan struct{})
+		releaseReaders := make(chan struct{})
+		writerWaiting := make(chan agent.ApprovalRequest, 1)
+		var closeOnce sync.Once
+		var writeRan atomic.Int32
+
+		makeReader := func(name string) tool.Tool {
+			return function.NewFunctionTool(func(ctx context.Context, _ struct{}) (string, error) {
+				if arrived.Add(1) == 2 {
+					closeOnce.Do(func() { close(bothReaders) })
+				}
+				select {
+				case <-bothReaders:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				select {
+				case <-releaseReaders:
+					return "ok-" + name, nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}, function.WithName("read_"+name), function.WithDescription("read "+name))
+		}
+		writeTool := function.NewFunctionTool(func(context.Context, struct{}) (string, error) {
+			writeRan.Add(1)
+			return "wrote", nil
+		}, function.WithName("write_note"), function.WithDescription("write"))
+
+		decider := agent.DeciderFunc(func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+			if req.AgentID == "writer" {
+				writerWaiting <- req
+				<-ctx.Done()
+				return agent.Decision{}, ctx.Err()
+			}
+			return agent.Decision{ID: req.ID, Allow: true}, nil
+		})
+		makeChildModel := func(toolName, out string) model.Model {
+			return mockmodel.New("m-"+toolName, func(ctx context.Context, req *model.Request) (*model.Response, error) {
+				if hasToolMessage(req) {
+					return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage(out)}}}, nil
+				}
+				return toolCall(toolName, `{}`), nil
+			})
+		}
+		parent := mockmodel.New("parent", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if hasToolMessage(req) {
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("parent-done")}}}, nil
+			}
+			return multiToolCalls(
+				makeToolCall("call-ra", "reader_a", `{"request":"a"}`),
+				makeToolCall("call-rb", "reader_b", `{"request":"b"}`),
+				makeToolCall("call-w", "writer", `{"request":"w"}`),
+			), nil
+		})
+
+		rt, err := New(Options{
+			Config: &cfg, Model: parent, DataDir: t.TempDir(), Decider: decider,
+			Subagents: []SubagentSpec{
+				{Name: "reader_a", Model: makeChildModel("read_a", "res-a"), ToolSpecs: []ToolSpec{{Tool: makeReader("a"), Kind: "read"}}},
+				{Name: "reader_b", Model: makeChildModel("read_b", "res-b"), ToolSpecs: []ToolSpec{{Tool: makeReader("b"), Kind: "read"}}},
+				{Name: "writer", Model: makeChildModel("write_note", "res-w"), ToolSpecs: []ToolSpec{{Tool: writeTool, Kind: "write"}}},
+			},
+			SubagentConcurrency: tool.ConcurrencyConfig{
+				Groups: []tool.ConcurrencyGroup{
+					{ToolNames: []string{"reader_a", "reader_b"}, Limit: 2},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		h, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "combined-cancel", Message: "go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var wReq agent.ApprovalRequest
+		select {
+		case wReq = <-writerWaiting:
+		case <-ctx.Done():
+			t.Fatal("writer never reached approval")
+		}
+		select {
+		case <-bothReaders:
+		case <-ctx.Done():
+			t.Fatal("readers never overlapped")
+		}
+
+		ins := h.(agent.RunInspector)
+		byAgent := map[string]agent.SubagentCall{}
+		for _, c := range ins.Subagents() {
+			byAgent[c.AgentID] = c
+		}
+		subA, err := ins.ObserveSubagent(byAgent["reader_a"].InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subA.Close()
+		subB, err := ins.ObserveSubagent(byAgent["reader_b"].InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subB.Close()
+		subW, err := ins.ObserveSubagent(wReq.InvocationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subW.Close()
+
+		if err := ins.CancelSubagent(wReq.InvocationID); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseReaders)
+
+		var uA, uB, uW []agent.SubagentUpdate
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); uA = drainSubagentUpdates(t, subA) }()
+		go func() { defer wg.Done(); uB = drainSubagentUpdates(t, subB) }()
+		go func() { defer wg.Done(); uW = drainSubagentUpdates(t, subW) }()
+
+		events := collect(t, h)
+		wg.Wait()
+
+		if h.Status().Status != "completed" || writeRan.Load() != 0 {
+			t.Fatalf("status=%+v writeRan=%d", h.Status(), writeRan.Load())
+		}
+		tA := assertUniqueTerminal(t, uA, agent.SubagentUpdateCompleted, byAgent["reader_a"].InvocationID)
+		tB := assertUniqueTerminal(t, uB, agent.SubagentUpdateCompleted, byAgent["reader_b"].InvocationID)
+		tW := assertUniqueTerminal(t, uW, agent.SubagentUpdateCancelled, wReq.InvocationID)
+		if tA.Result != "res-a" || tB.Result != "res-b" || tW.Result != "" {
+			t.Fatalf("results A=%q B=%q W=%q", tA.Result, tB.Result, tW.Result)
+		}
+		var sawPendingApproval bool
+		for _, u := range uW {
+			if u.Kind == agent.SubagentUpdateApprovalRequested && u.ApprovalID == wReq.ID {
+				sawPendingApproval = true
+			}
+		}
+		if !sawPendingApproval {
+			t.Fatalf("writer observer missed pending approval snapshot: %+v", uW)
+		}
+		assertToolPairs(t, events, []string{"call-ra", "call-rb", "call-w"})
+	})
+
+	t.Run("parallel_budget_exhaustion_closes_observers_cleanly", func(t *testing.T) {
+		cfg := quietConfig(t)
+		cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+		cfg.Context.MaxLLMCalls = config.Int(20)
+		cfg.Context.TotalMaxLLMCalls = config.Int(2)
+
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var enteredOnce sync.Once
+		roTool := function.NewFunctionTool(func(context.Context, struct{}) (string, error) { return "ok", nil }, function.WithName("ro"), function.WithDescription("ro"))
+
+		childModel := mockmodel.New("budget-child", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			enteredOnce.Do(func() {
+				close(firstEntered)
+				<-releaseFirst
+			})
+			return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("child-ok")}}}, nil
+		})
+		parent := mockmodel.New("parent", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+			if hasToolMessage(req) {
+				return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}}, nil
+			}
+			return multiToolCalls(
+				makeToolCall("c1", "reader_a", `{"request":"a"}`),
+				makeToolCall("c2", "reader_b", `{"request":"b"}`),
+			), nil
+		})
+
+		rt, err := New(Options{
+			Config: &cfg, Model: parent, DataDir: t.TempDir(),
+			Subagents: []SubagentSpec{
+				{Name: "reader_a", Model: childModel, ToolSpecs: []ToolSpec{{Tool: roTool, Kind: "read"}}},
+				{Name: "reader_b", Model: childModel, ToolSpecs: []ToolSpec{{Tool: roTool, Kind: "read"}}},
+			},
+			SubagentConcurrency: tool.ConcurrencyConfig{
+				Groups: []tool.ConcurrencyGroup{{ToolNames: []string{"reader_a", "reader_b"}, Limit: 2}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		h, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "combined-budget", Message: "go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-firstEntered:
+		case <-ctx.Done():
+			t.Fatal("child never started")
+		}
+		ins := h.(agent.RunInspector)
+		var subs []agent.SubagentSubscription
+		for _, c := range ins.Subagents() {
+			s, err := ins.ObserveSubagent(c.InvocationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			subs = append(subs, s)
+		}
+		close(releaseFirst)
+
+		events := collect(t, h)
+		last := events[len(events)-1]
+		body := mustTerminal(t, last)
+		if last.Kind != agent.EventFailed || body.Reason != agent.ReasonBudgetExceeded || body.Scope != agent.ScopeRun {
+			t.Fatalf("terminal %s %#v", last.Kind, body)
+		}
+		for _, s := range subs {
+			updates := drainSubagentUpdates(t, s)
+			if len(updates) == 0 || !updates[len(updates)-1].Terminal() {
+				t.Fatalf("observer %s did not receive terminal update: %+v", s.InvocationID(), updates)
+			}
+			_ = s.Close()
+		}
+		// Late subscription on all children after budget stop also returns unique terminal and closes.
+		for _, c := range ins.Subagents() {
+			late, err := ins.ObserveSubagent(c.InvocationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updates := drainSubagentUpdates(t, late)
+			if len(updates) != 1 || !updates[0].Terminal() {
+				t.Fatalf("late observer %s mismatch: %+v", c.InvocationID, updates)
+			}
+		}
+	})
 }
