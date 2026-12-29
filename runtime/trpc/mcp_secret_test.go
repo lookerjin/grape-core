@@ -283,6 +283,7 @@ func TestPluginMCPCannotExfiltrateHostCredentials(t *testing.T) {
 }
 
 func TestPluginStdioTrustIsUserGranted(t *testing.T) {
+	bin := buildStdioFixtureBin(t)
 	marker := filepath.Join(t.TempDir(), "started")
 	root := t.TempDir()
 	mgr, err := plugin.NewManager(filepath.Join(root, "plugins"))
@@ -294,8 +295,8 @@ func TestPluginStdioTrustIsUserGranted(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"mcpServers": map[string]any{
 			"demo": map[string]any{
-				"command": "sh",
-				"args":    []string{"-c", "echo started > " + marker},
+				"command": bin,
+				"args":    []string{"-pid-file", marker, "-exit"},
 			},
 		},
 	})

@@ -3,6 +3,7 @@ package trpcruntime
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
@@ -30,10 +31,23 @@ type stdioProcessExitProof struct {
 	ExitCode uint32
 }
 
-// classifyWindowsStdioCloseError treats the upstream trpc-mcp-go post-Wait
-// Kill error on Windows as benign ONLY when production code holds real OS
+// windowsPostWaitCloseTokenRe strictly matches the inner "[...]" slice printed
+// by trpc-mcp-go@v0.0.21 transport_stdio.go ("close errors: %v") when EVERY
+// collected error is solely a post-Wait artifact caused by upstream cancelling
+// cmd's context before closing pipes and unconditionally calling Process.Kill()
+// after <-t.done has already reaped the process:
+//   - "failed to close (stdin|stdout|stderr): close <pipe>: file already closed"
+//     (cmd.Wait() closes StdoutPipe/StderrPipe/StdinPipe before transport.close())
+//   - "failed to clean process group: invalid argument"
+//     (cmd.Process.Kill() after cmd.Wait() released the Windows process handle)
+var windowsPostWaitCloseTokenRe = regexp.MustCompile(
+	`^(?:failed to close (?:stdin|stdout|stderr): close [^:\[\]]+: file already closed|failed to clean process group: invalid argument)(?: (?:failed to close (?:stdin|stdout|stderr): close [^:\[\]]+: file already closed|failed to clean process group: invalid argument))*$`,
+)
+
+// classifyWindowsStdioCloseError treats upstream trpc-mcp-go post-Wait close
+// artifacts on Windows as benign ONLY when production code holds real OS
 // process-handle proof that the tracked child process has already exited AND
-// the close error contains no other failure (such as pipe close errors).
+// every item in "close errors: [...]" is strictly a post-Wait artifact.
 // In all other cases it returns err unchanged (fail closed).
 func classifyWindowsStdioCloseError(err error, proof stdioProcessExitProof) error {
 	if err == nil {
@@ -42,7 +56,13 @@ func classifyWindowsStdioCloseError(err error, proof stdioProcessExitProof) erro
 	if !proof.Tracked || !proof.Exited {
 		return err
 	}
-	if err.Error() != upstreamWindowsPostWaitKillCloseErr {
+	msg := err.Error()
+	const prefix = "close errors: ["
+	if !strings.HasPrefix(msg, prefix) || !strings.HasSuffix(msg, "]") {
+		return err
+	}
+	inner := msg[len(prefix) : len(msg)-1]
+	if !windowsPostWaitCloseTokenRe.MatchString(inner) {
 		return err
 	}
 	return nil

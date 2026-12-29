@@ -99,7 +99,12 @@ func TestSandboxSymlinkThenHostFileTool(t *testing.T) {
 		`read_file` + "\n" + `{"file_name":"leak"}`,
 		`save_file` + "\n" + `{"file_name":"leak","contents":"PWNED","overwrite":true}`,
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS == "windows" {
+		// Windows managed run_command fails closed before creating leak; skip
+		// the follow-up save_file (which would legitimately create a regular
+		// workspace file named "leak") so we verify zero host side effects.
+		script = script[:2]
+	} else {
 		requireManagedSandbox(t)
 	}
 	events := runScript(t, ws, agent.PermissionWorkspaceWrite, sandbox.ModeManaged, script)
