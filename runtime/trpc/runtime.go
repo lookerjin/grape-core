@@ -221,6 +221,7 @@ type Runtime struct {
 
 // New validates options, opens SQLite, and builds a tRPC runner.
 func New(opts Options) (_ *Runtime, resultErr error) {
+	freezeDiagnosticsDefault()
 	startup := opts.StartupContext
 	if startup == nil {
 		startup = context.Background()
