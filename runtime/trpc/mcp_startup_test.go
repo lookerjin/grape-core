@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +26,9 @@ import (
 func buildStdioFixtureBin(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "mcpstdio")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", bin, "./testdata/mcpstdio")
 	build.Dir = moduleRoot(t)
 	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")
@@ -39,8 +42,8 @@ func trackedStdioServerConfig(name, bin, pidFile string) config.MCPServerConfig 
 	return config.MCPServerConfig{
 		Name:      name,
 		Transport: "stdio",
-		Command:   "sh",
-		Args:      []string{"-c", `echo $$ > "$1" && exec "$2"`, "sh", pidFile, bin},
+		Command:   bin,
+		Args:      []string{"-pid-file", pidFile},
 		Trust:     "host",
 	}
 }
@@ -56,19 +59,6 @@ func readPIDFile(t *testing.T, pidFile string) int {
 		t.Fatalf("invalid pid %q in %s: %v", string(raw), pidFile, err)
 	}
 	return pid
-}
-
-func waitProcessExited(t *testing.T, pid int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("stdio MCP process pid %d is still alive after startup failure cleanup", pid)
 }
 
 func newLocalStreamableMCPServer(t *testing.T, name string) string {
@@ -225,8 +215,8 @@ func TestMCPStrictSecondServerFailureMatchesNormalAndKeepsGoodServerUsable(t *te
 			second: config.MCPServerConfig{
 				Name:      "second",
 				Transport: "stdio",
-				Command:   "sh",
-				Args:      []string{"-c", "exit 0"},
+				Command:   stdioBin,
+				Args:      []string{"-exit"},
 				Trust:     "host",
 			},
 			wantStage:  mcp.StageInit,
@@ -352,7 +342,7 @@ func TestMCPStartupDeadlineCancelCleanupAndRetry(t *testing.T) {
 		cfg.MCP.Strict = true
 		cfg.MCP.Servers = []config.MCPServerConfig{
 			{Name: "good", Transport: "streamable", URL: goodURL},
-			{Name: "slow-stdio", Transport: "stdio", Command: "sh", Args: []string{"-c", "sleep 5"}, Trust: "host", Timeout: "120ms"},
+			{Name: "slow-stdio", Transport: "stdio", Command: stdioBin, Args: []string{"-delay", "5s"}, Trust: "host", Timeout: "120ms"},
 		}
 		rt, err := New(Options{Config: &cfg, Model: pingMockModel("good"), DataDir: t.TempDir()})
 		if rt != nil || err == nil {

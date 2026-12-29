@@ -6,8 +6,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"log"
 	"os"
+	"strconv"
 	"time"
 
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
@@ -28,6 +30,19 @@ type echoOut struct {
 
 func main() {
 	log.SetOutput(os.Stderr)
+	pidFile := flag.String("pid-file", "", "record the native process ID")
+	exit := flag.Bool("exit", false, "exit before initialization")
+	delay := flag.Duration("delay", 0, "delay initialization")
+	flag.Parse()
+	if *pidFile != "" {
+		if err := os.WriteFile(*pidFile, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *exit {
+		return
+	}
+	time.Sleep(*delay)
 	server := mcp.NewStdioServer("grape-echo", "1.0.0")
 	server.RegisterTool(
 		mcp.NewTool("echo", mcp.WithDescription("Echo a message"), mcp.WithInputStruct[echoIn]()),
