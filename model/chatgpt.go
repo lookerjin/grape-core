@@ -115,6 +115,7 @@ type chatGPTSession struct {
 	Expires, EarliestRefresh                  time.Time
 	VerifyAt                                  time.Time
 	Revoking                                  bool
+	SignedOut                                 bool
 }
 
 // BeginChatGPTLogin binds the loopback listener before returning its browser URL.
@@ -192,7 +193,8 @@ func (r *Registry) replaceChatGPT(id string, expected, next chatGPTSession) erro
 		return err
 	}
 	if current.ClientID != expected.ClientID || current.Subject != expected.Subject ||
-		current.Revision != expected.Revision || current.Revoking != expected.Revoking {
+		current.Revision != expected.Revision || current.Revoking != expected.Revoking ||
+		current.SignedOut != expected.SignedOut {
 		return ErrReauth
 	}
 	return r.writeChatGPT(id, next)
@@ -367,9 +369,23 @@ func (s *chatGPTSession) apply(token chatGPTToken, now time.Time) error {
 	return nil
 }
 
+func (s chatGPTSession) hasGrantMaterial() bool {
+	return s.AccessToken != "" || s.RefreshToken != "" || s.IDToken != "" || s.Scope != "" || !s.VerifyAt.IsZero()
+}
+
 func (s chatGPTSession) status() string {
 	switch {
-	case s.Revoking || s.Subject == "":
+	case s.Revoking:
+		return "reauth_required"
+	case s.SignedOut:
+		if !s.hasGrantMaterial() {
+			return "signed_out"
+		}
+		return "reauth_required"
+	case s.Subject == "":
+		if !s.hasGrantMaterial() {
+			return "authorization_pending"
+		}
 		return "reauth_required"
 	case !hasScope(s.Scope, chatGPTScope):
 		if s.IDToken != "" {
@@ -388,13 +404,14 @@ func (s chatGPTSession) accessWithoutRefresh() (string, error) {
 	switch s.status() {
 	case "sharing_disabled":
 		return "", ErrPlanNotAuthorized
-	case "reauth_required":
-		return "", ErrReauth
 	case "ready":
 		if s.AccessToken == "" {
 			return "", ErrCredentialUnavailable
 		}
 		return s.AccessToken, nil
+	case "refresh_required":
+	default:
+		return "", ErrReauth
 	}
 	if s.VerifyAt.IsZero() {
 		if s.RefreshToken == "" {
@@ -471,7 +488,7 @@ func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, err
 			return "", ErrCredentialUnavailable
 		}
 		if sub != saved.Subject {
-			return "", r.clearChatGPT(c.ID, saved, ErrReauth)
+			return "", r.clearChatGPT(c.ID, saved, false, ErrReauth)
 		}
 		saved.VerifyAt = time.Time{}
 		if err := r.replaceChatGPT(c.ID, saved, saved); err != nil {
@@ -496,14 +513,14 @@ func (r *Registry) refreshChatGPT(ctx context.Context, id string, saved *chatGPT
 		"refresh_token": {saved.RefreshToken},
 	})
 	if errors.Is(err, ErrReauth) {
-		return r.clearChatGPT(id, *saved, err)
+		return r.clearChatGPT(id, *saved, false, err)
 	}
 	if err != nil {
 		return err
 	}
 	now := time.Now()
 	if err := saved.apply(token, now); err != nil {
-		return r.clearChatGPT(id, *saved, err)
+		return r.clearChatGPT(id, *saved, false, err)
 	}
 	if token.IDToken != "" {
 		saved.VerifyAt = now
@@ -511,9 +528,9 @@ func (r *Registry) refreshChatGPT(ctx context.Context, id string, saved *chatGPT
 	return r.replaceChatGPT(id, *saved, *saved)
 }
 
-func (r *Registry) clearChatGPT(id string, saved chatGPTSession, result error) error {
+func (r *Registry) clearChatGPT(id string, saved chatGPTSession, signedOut bool, result error) error {
 	return errors.Join(r.replaceChatGPT(id, saved, chatGPTSession{
-		ClientID: saved.ClientID, Subject: saved.Subject, Revision: uuid.New().String(),
+		ClientID: saved.ClientID, Subject: saved.Subject, Revision: uuid.New().String(), SignedOut: signedOut,
 	}), result)
 }
 
@@ -536,19 +553,19 @@ func (r *Registry) SignOutChatGPT(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	saved.Revoking, saved.Revision = true, uuid.New().String()
-	if err := r.writeChatGPT(id, saved); err != nil {
-		return err
-	}
 	var remote error
 	if saved.RefreshToken != "" {
+		saved.Revoking, saved.Revision = true, uuid.New().String()
+		if err := r.writeChatGPT(id, saved); err != nil {
+			return err
+		}
 		if !revokeChatGPT(ctx, saved) {
 			remote = ErrRevocationUnconfirmed
 		}
 	} else if saved.AccessToken != "" {
 		remote = ErrRevocationUnconfirmed
 	}
-	return r.clearChatGPT(id, saved, remote)
+	return r.clearChatGPT(id, saved, true, remote)
 }
 
 func revokeChatGPT(ctx context.Context, saved chatGPTSession) bool {
