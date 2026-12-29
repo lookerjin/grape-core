@@ -5,17 +5,18 @@ import "errors"
 // Sentinel errors distinguish the public failure classes. Wrap them with
 // [Error] so callers can use errors.Is and still read the operation.
 var (
-	ErrCheckpointLimit    = errors.New("checkpoint storage limit exceeded")
-	ErrInvalidConfig      = errors.New("invalid config")
-	ErrPermissionDenied   = errors.New("permission denied")
-	ErrSandboxUnavailable = errors.New("sandbox unavailable")
-	ErrRunCancelled       = errors.New("run cancelled")
-	ErrModel              = errors.New("model error")
-	ErrTool               = errors.New("tool error")
-	ErrSession            = errors.New("session error")
-	ErrSessionNotFound    = errors.New("session not found")
-	ErrShutdownIncomplete = errors.New("runtime shutdown is still in progress")
-	ErrPlugin             = errors.New("plugin error")
+	ErrCheckpointLimit       = errors.New("checkpoint storage limit exceeded")
+	ErrInvalidConfig         = errors.New("invalid config")
+	ErrPermissionDenied      = errors.New("permission denied")
+	ErrSandboxUnavailable    = errors.New("sandbox unavailable")
+	ErrRunCancelled          = errors.New("run cancelled")
+	ErrModel                 = errors.New("model error")
+	ErrTool                  = errors.New("tool error")
+	ErrSession               = errors.New("session error")
+	ErrSessionNotFound       = errors.New("session not found")
+	ErrHistoryAnchorNotFound = errors.New("history anchor not found")
+	ErrShutdownIncomplete    = errors.New("runtime shutdown is still in progress")
+	ErrPlugin                = errors.New("plugin error")
 )
 
 // Error is a wrapped public failure. Kind is one of the sentinel errors.
