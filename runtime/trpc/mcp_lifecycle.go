@@ -93,7 +93,7 @@ func (rt *Runtime) changeMCP(ctx context.Context, name string, next *mcp.Server,
 			}
 			set, e := rt.dialMCP(ctx, *next)
 			if e != nil {
-				return errors.New(redactDetail(e.Error(), rt.secretSnapshot()))
+				return e
 			}
 			live, status.Tools = newLiveMCP(ctx, set, rt, mcpKind(*next))
 			status.State = "connected"

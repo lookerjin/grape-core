@@ -51,10 +51,23 @@ func (m *countingModel) GenerateContent(ctx context.Context, req *model.Request)
 		req = &copyReq
 	}
 	stateFrom(ctx).noteProjection(ctx, m.Info(), req)
+	meta := modelCallFrom(ctx)
+	if meta == nil {
+		meta = newModelCallMeta()
+		ctx = withModelCall(ctx, meta)
+	}
 	if m.nativeOwner != "" {
+		meta.setResponsesProtocol()
 		return m.generateResponses(ctx, req)
 	}
-	return m.inner.GenerateContent(ctx, req)
+	if _, ok := m.inner.(unboundModel); ok {
+		return m.inner.GenerateContent(ctx, req)
+	}
+	src, err := m.inner.GenerateContent(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return observeModelResponses(ctx, src, meta), nil
 }
 
 func (m *countingModel) Info() model.Info { return m.inner.Info() }
