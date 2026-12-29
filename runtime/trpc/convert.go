@@ -23,6 +23,7 @@ type converter struct {
 	runID        string
 	sessionID    string
 	seenTool     map[string]struct{}
+	billedTool   map[string]struct{}
 	openTool     map[string]string
 	closeStatus  string
 	failedToolID string
@@ -37,12 +38,13 @@ func newConverter(runID, sessionID string, maxField int, secrets []string) *conv
 		maxField = 8192
 	}
 	return &converter{
-		runID:     runID,
-		sessionID: sessionID,
-		seenTool:  map[string]struct{}{},
-		openTool:  map[string]string{},
-		maxField:  maxField,
-		secrets:   secrets,
+		runID:      runID,
+		sessionID:  sessionID,
+		seenTool:   map[string]struct{}{},
+		billedTool: map[string]struct{}{},
+		openTool:   map[string]string{},
+		maxField:   maxField,
+		secrets:    secrets,
 	}
 }
 
@@ -50,6 +52,11 @@ func (c *converter) convert(evt *event.Event) []agent.Event {
 	if evt == nil || evt.Response == nil {
 		return nil
 	}
+	out := c.split(evt)
+	return c.nonEmpty(c.attachUsage(evt, out))
+}
+
+func (c *converter) split(evt *event.Event) []agent.Event {
 	if evt.StructuredOutput != nil && c.schema != nil && evt.Author == c.outputAuthor {
 		c.validOutput = c.schema.Validate(evt.StructuredOutput) == nil
 		if c.validOutput {
@@ -78,7 +85,7 @@ func (c *converter) convert(evt *event.Event) []agent.Event {
 		if evt.IsPartial {
 			return nil
 		}
-		return c.nonEmpty(c.toolEnds(evt))
+		return c.toolEnds(evt)
 	}
 	if evt.IsError() {
 		out = append(out, c.errorEvent(evt))
@@ -102,7 +109,68 @@ func (c *converter) convert(evt *event.Event) []agent.Event {
 			Author: evt.Author,
 		})))
 	}
-	return c.nonEmpty(out)
+	return out
+}
+
+func (c *converter) attachUsage(evt *event.Event, out []agent.Event) []agent.Event {
+	if evt == nil || evt.Response == nil || evt.IsPartial {
+		return out
+	}
+	usage := publicUsage(evt.Usage)
+	if usage == nil {
+		return out
+	}
+	ids := toolCallIDs(evt)
+	if len(out) == 0 {
+		if len(ids) > 0 && c.allToolsBilled(ids) {
+			return nil
+		}
+		out = append(out, c.base(evt, agent.EventRaw, agent.MustPayload(agent.RawPayload{
+			Object: evt.Object,
+			Author: evt.Author,
+		})))
+	}
+	out[len(out)-1].Usage = usage
+	c.markToolsBilled(ids)
+	return out
+}
+
+func toolCallIDs(evt *event.Event) []string {
+	var ids []string
+	for _, choice := range evt.Choices {
+		for _, call := range choice.Message.ToolCalls {
+			if call.ID != "" {
+				ids = append(ids, call.ID)
+			}
+		}
+		for _, call := range choice.Delta.ToolCalls {
+			if call.ID != "" {
+				ids = append(ids, call.ID)
+			}
+		}
+	}
+	return ids
+}
+
+func (c *converter) allToolsBilled(ids []string) bool {
+	for _, id := range ids {
+		if _, ok := c.billedTool[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *converter) markToolsBilled(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if c.billedTool == nil {
+		c.billedTool = map[string]struct{}{}
+	}
+	for _, id := range ids {
+		c.billedTool[id] = struct{}{}
+	}
 }
 
 // JSON may escape a credential (for example '<' or a quotation mark).
@@ -316,13 +384,11 @@ func (c *converter) base(evt *event.Event, kind agent.EventKind, payload json.Ra
 	author := ""
 	trace := ""
 	requestID := ""
-	var usage *model.Usage
 	if evt != nil {
 		ts = evt.Timestamp
 		author = evt.Author
 		trace = evt.InvocationID
 		requestID = evt.RequestID
-		usage = evt.Usage
 	}
 	if ts.IsZero() {
 		ts = time.Now().UTC()
@@ -340,7 +406,6 @@ func (c *converter) base(evt *event.Event, kind agent.EventKind, payload json.Ra
 	if requestID != "" {
 		ev.RunID = requestID
 	}
-	ev.Usage = publicUsage(usage)
 	return ev
 }
 

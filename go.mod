@@ -16,12 +16,12 @@ require (
 	golang.org/x/oauth2 v0.34.0
 	google.golang.org/genai v1.36.0
 	gopkg.in/yaml.v3 v3.0.1
-	trpc.group/trpc-go/trpc-agent-go v1.13.0-beta.2
-	trpc.group/trpc-go/trpc-agent-go/model/anthropic v1.12.0
-	trpc.group/trpc-go/trpc-agent-go/model/gemini v1.12.0
-	trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3 v1.13.0-beta.1
-	trpc.group/trpc-go/trpc-agent-go/session/sqlite v1.12.0
-	trpc.group/trpc-go/trpc-mcp-go v0.0.20
+	trpc.group/trpc-go/trpc-agent-go v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/model/anthropic v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/model/gemini v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/model/openai/sdkv3 v1.13.0
+	trpc.group/trpc-go/trpc-agent-go/session/sqlite v1.13.0
+	trpc.group/trpc-go/trpc-mcp-go v0.0.21
 )
 
 require (

@@ -53,7 +53,7 @@ type DenyList struct {
 }
 
 // SensitivePaths builds the no-access list. Only host paths that exist are
-// returned. Missing defaults are omitted because v1.12.0 does not mask a
+// returned. Missing defaults are omitted because v1.13.0 does not mask a
 // missing absolute path that sits outside a writable mount. Globs must be
 // workspace-relative; absolute globs are rejected.
 func SensitivePaths(req DenyRequest) (DenyList, error) {
@@ -126,7 +126,7 @@ func isGlob(raw string) bool {
 func normalizeGlob(raw string) (string, error) {
 	raw = strings.TrimPrefix(raw, "file:")
 	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) || filepath.IsAbs(raw) {
-		return "", fmt.Errorf("sandbox.deny_read glob %q must be workspace-relative; v1.12.0 rejects absolute no-access globs on Linux", raw)
+		return "", fmt.Errorf("sandbox.deny_read glob %q must be workspace-relative; v1.13.0 rejects absolute no-access globs on Linux", raw)
 	}
 	glob := filepath.ToSlash(filepath.Clean(raw))
 	if glob == "." || glob == ".." || strings.HasPrefix(glob, "../") {

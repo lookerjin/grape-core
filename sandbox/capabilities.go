@@ -3,13 +3,13 @@ package sandbox
 import "fmt"
 
 // HostReadLimitation explains why FilesystemIsolation is false on the
-// managed profile shipped with trpc-agent-go v1.12.0.
+// managed profile shipped with trpc-agent-go v1.13.0.
 //
 // WorkspaceWriteProfile on Linux starts bubblewrap with --ro-bind / /.
 // The workspace write grant is an extra --bind. Files outside that grant
 // stay readable. Writes outside it are denied. This SDK does not report
 // that profile as filesystem isolation.
-const HostReadLimitation = "trpc-agent-go v1.12.0 WorkspaceWriteProfile mounts the host root read-only (--ro-bind / / on Linux). Files outside the workspace stay readable, so FilesystemIsolation is false. Existing sensitive paths in SensitivePathsMasked are covered with WithNoAccessPaths and are not readable. Writes outside an explicit write grant are denied."
+const HostReadLimitation = "trpc-agent-go v1.13.0 WorkspaceWriteProfile mounts the host root read-only (--ro-bind / / on Linux). Files outside the workspace stay readable, so FilesystemIsolation is false. Existing sensitive paths in SensitivePathsMasked are covered with WithNoAccessPaths and are not readable. Writes outside an explicit write grant are denied."
 
 // WindowsUnavailable is the reason reported when the host has no managed backend.
 const WindowsUnavailable = "managed OS sandbox backend is not implemented on windows"
