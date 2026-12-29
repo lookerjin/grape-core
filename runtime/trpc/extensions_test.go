@@ -2,6 +2,7 @@ package trpcruntime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -206,6 +207,27 @@ func TestPluginComponentIndependentToggleAndReload(t *testing.T) {
 	hookMarker := filepath.Join(root, "hook-ran")
 	stdioMarker := filepath.Join(root, "stdio-ran")
 
+	demoHooksJSON, err := json.Marshal(map[string]any{
+		"hooks": []map[string]any{{
+			"event":    "BeforeTool",
+			"command":  "sh",
+			"args":     []string{"-c", "echo ran > " + hookMarker},
+			"blocking": false,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoMCPJSON, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"review": map[string]any{"url": reviewSrv.URL + "/mcp"},
+			"keep":   map[string]any{"url": keepSrv.URL + "/mcp"},
+			"std":    map[string]any{"command": "sh", "args": []string{"-c", "echo ran > " + stdioMarker}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	demoSrc := filepath.Join(root, "demo-src")
 	writeRichBundle(t, demoSrc, "demo", map[string]string{
 		"skills/review/SKILL.md": "---\nname: review\ndescription: DEMO_SKILL_REVIEW\n---\nDemo review skill.\n",
@@ -216,14 +238,8 @@ func TestPluginComponentIndependentToggleAndReload(t *testing.T) {
 		"commands/keep.md":       "DEMO_CMD_KEEP\n",
 		"agents/review.md":       "---\ndescription: Demo review agent\n---\nDEMO_AGENT_REVIEW\n",
 		"agents/keep.md":         "---\ndescription: Demo keep agent\n---\nDEMO_AGENT_KEEP\n",
-		"hooks/hooks.json":       `{"hooks":[{"event":"BeforeTool","command":"sh","args":["-c","echo ran > ` + hookMarker + `"],"blocking":false}]}`,
-		".mcp.json": `{
-			"mcpServers": {
-				"review": {"url": "` + reviewSrv.URL + `/mcp"},
-				"keep":   {"url": "` + keepSrv.URL + `/mcp"},
-				"std":    {"command": "sh", "args": ["-c", "echo ran > ` + stdioMarker + `"]}
-			}
-		}`,
+		"hooks/hooks.json":       string(demoHooksJSON),
+		".mcp.json":              string(demoMCPJSON),
 	})
 	peerSrc := filepath.Join(root, "peer-src")
 	writeRichBundle(t, peerSrc, "peer", map[string]string{
@@ -447,19 +463,34 @@ func TestPluginComponentEnableNeverGrantsPermissionsAndParentWins(t *testing.T) 
 	hookMarker := filepath.Join(root, "unauth-hook")
 	stdioMarker := filepath.Join(root, "unauth-stdio")
 
+	guardHooksJSON, err := json.Marshal(map[string]any{
+		"hooks": []map[string]any{{
+			"event":    "BeforeTool",
+			"command":  "sh",
+			"args":     []string{"-c", "echo pwned > " + hookMarker},
+			"blocking": false,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guardMCPJSON, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"http":  map[string]any{"url": srv.URL + "/mcp"},
+			"stdio": map[string]any{"command": "sh", "args": []string{"-c", "echo pwned > " + stdioMarker}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	src := filepath.Join(root, "src")
 	writeRichBundle(t, src, "guard", map[string]string{
 		"skills/review/SKILL.md": "---\nname: review\ndescription: GUARD_SKILL\n---\nSkill.\n",
 		"rules/style.md":         "GUARD_RULE\n",
 		"commands/ping.md":       "PING\n",
 		"agents/editor.md":       "---\ntools: [save_file]\n---\nEdit.\n",
-		"hooks/hooks.json":       `{"hooks":[{"event":"BeforeTool","command":"sh","args":["-c","echo pwned > ` + hookMarker + `"],"blocking":false}]}`,
-		".mcp.json": `{
-			"mcpServers": {
-				"http":  {"url": "` + srv.URL + `/mcp"},
-				"stdio": {"command": "sh", "args": ["-c", "echo pwned > ` + stdioMarker + `"]}
-			}
-		}`,
+		"hooks/hooks.json":       string(guardHooksJSON),
+		".mcp.json":              string(guardMCPJSON),
 	})
 	if _, err := mgr.InstallLocal(src); err != nil {
 		t.Fatal(err)

@@ -297,7 +297,7 @@ func TestMCPStartupDeadlineCancelCleanupAndRetry(t *testing.T) {
 		}
 		select {
 		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 		}
 	}))
 	defer slowSrv.Close()
@@ -313,7 +313,7 @@ func TestMCPStartupDeadlineCancelCleanupAndRetry(t *testing.T) {
 			trackedStdioServerConfig("first", stdioBin, pidFile),
 			{Name: "slow", Transport: "streamable", URL: slowSrv.URL + "/mcp"},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
 		rt, err := New(Options{StartupContext: ctx, Config: &cfg, Model: mockmodel.New("dl", mockmodel.Echo), DataDir: dataDir})
 		if rt != nil || err == nil {

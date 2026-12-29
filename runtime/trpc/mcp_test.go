@@ -5,7 +5,6 @@ import (
 	"errors"
 	"github.com/lookerjin/grape-core/mcp"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,13 +16,7 @@ import (
 )
 
 func TestMCPStdioToolCallAndDeniedServerNotStarted(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "mcpstdio")
-	build := exec.Command("go", "build", "-o", bin, "./testdata/mcpstdio")
-	build.Dir = moduleRoot(t)
-	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build server: %v\n%s", err, out)
-	}
+	bin := buildStdioFixtureBin(t)
 	cfg := config.Default()
 	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
 	cfg.Journal.Enabled = false

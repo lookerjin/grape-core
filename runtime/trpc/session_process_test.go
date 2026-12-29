@@ -4,12 +4,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestSessionRestoresAcrossProcesses(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "sessionturn")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", bin, "./internal/cmd/sessionturn")
 	build.Dir = moduleRoot(t)
 	build.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=local")

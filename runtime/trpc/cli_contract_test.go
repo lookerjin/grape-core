@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -86,12 +87,22 @@ func TestPerRunPluginWorkspace(t *testing.T) {
 	}
 	defer rt.Close()
 	moved := filepath.Join(root, "original")
-	if err = os.Rename(extra, moved); err != nil {
-		t.Fatal(err)
-	}
 	outside := t.TempDir()
-	if err = os.Symlink(outside, extra); err != nil {
-		t.Fatal(err)
+	targetDir := moved
+	if runtime.GOOS == "windows" {
+		// On Windows, os.Root pins extra via an open directory handle so the
+		// kernel itself refuses renaming/replacing the directory while open.
+		if err = os.Rename(extra, moved); err == nil {
+			t.Fatal("expected Windows open os.Root handle to prevent renaming pinned directory")
+		}
+		targetDir = extra
+	} else {
+		if err = os.Rename(extra, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Symlink(outside, extra); err != nil {
+			t.Fatal(err)
+		}
 	}
 	q := agent.RunRequest{UserID: "u", SessionID: "s", AgentID: "editor", Permission: agent.PermissionReadOnly, Message: "read"}
 	h, err := rt.Start(ctx, q)
@@ -99,7 +110,7 @@ func TestPerRunPluginWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	collect(t, h)
-	if _, err = os.Stat(filepath.Join(moved, "result")); !os.IsNotExist(err) || len(approvals) != 0 {
+	if _, err = os.Stat(filepath.Join(targetDir, "result")); !os.IsNotExist(err) || len(approvals) != 0 {
 		t.Fatalf("read-only write or approval: %v %v", err, approvals)
 	}
 	q.Permission = agent.PermissionWorkspaceWrite
@@ -110,7 +121,7 @@ func TestPerRunPluginWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	evs := collect(t, h)
-	got, err := os.ReadFile(filepath.Join(moved, "result"))
+	got, err := os.ReadFile(filepath.Join(targetDir, "result"))
 	if err != nil || string(got) != "approved" {
 		t.Fatalf("write failed: %v %s %#v", err, got, h.Status())
 	}
