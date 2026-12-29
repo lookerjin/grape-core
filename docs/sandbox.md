@@ -10,7 +10,7 @@
 | `danger_full_access` | any | host process, isolation `none` |
 | any write mode | `external` | the named `sandbox.Backend` after `Healthy` |
 
-Managed mode on Linux uses tRPC bubblewrap. The preflight runs `/bin/true` inside the sandbox. If bubblewrap is missing or the preflight fails, `Execute` returns `agent.ErrSandboxUnavailable` and does not run the command on the host.
+Managed mode on Linux uses tRPC bubblewrap and runs `/bin/true` as its preflight probe. Managed mode on macOS uses tRPC Seatbelt (`sandbox-exec`) and runs `/usr/bin/true` as its preflight probe. Neither searches `PATH`. If the backend is missing or the preflight fails, `Execute` returns `agent.ErrSandboxUnavailable` and does not run the command on the host.
 
 A managed command inherits the core shell environment (`PATH`, `HOME`, `LANG`, `TERM`, and the other startup variables), not the full host environment. Names that look like secrets are removed. `sandbox.env_allow` replaces that list. `HOME` inside the sandbox is the workspace home, not the host home.
 

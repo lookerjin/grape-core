@@ -25,11 +25,14 @@ import (
 // the fail-closed path without a Windows machine. That simulation is not a
 // Windows verification.
 type commandExecutor struct {
-	cfg         config.Config
-	platform    string
-	sandboxRoot string
-	dataDir     string
-	external    sandbox.Backend
+	cfg          config.Config
+	platform     string
+	sandboxRoot  string
+	dataDir      string
+	external     sandbox.Backend
+	probeCmd     string
+	probeArgs    []string
+	probeTimeout time.Duration
 
 	mu     sync.Mutex
 	probed bool
@@ -62,6 +65,35 @@ func (e *commandExecutor) Capabilities(ctx context.Context) (sandbox.Capabilitie
 	return e.probe(ctx)
 }
 
+func (e *commandExecutor) probeCommand() (string, []string, time.Duration) {
+	cmd := e.probeCmd
+	if cmd == "" {
+		// Use trusted system absolute paths without searching PATH, matching
+		// upstream trpc-agent-go/codeexecutor/sandbox preflight binaries.
+		switch e.platform {
+		case "darwin":
+			cmd = "/usr/bin/true"
+		default:
+			cmd = "/bin/true"
+		}
+	}
+	timeout := e.probeTimeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return cmd, e.probeArgs, timeout
+}
+
+func (e *commandExecutor) resolvedSandboxRoot() (string, error) {
+	if err := os.MkdirAll(e.sandboxRoot, 0o755); err != nil {
+		return "", err
+	}
+	if resolved, err := coding.Resolve(e.sandboxRoot); err == nil {
+		return resolved, nil
+	}
+	return e.sandboxRoot, nil
+}
+
 func (e *commandExecutor) probe(ctx context.Context) (sandbox.Capabilities, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -73,21 +105,32 @@ func (e *commandExecutor) probe(ctx context.Context) (sandbox.Capabilities, erro
 		return e.caps, nil
 	}
 	var preflight error
-	rt := trpcsandbox.NewRuntime(
-		trpcsandbox.WithWorkspaceRoot(e.sandboxRoot),
-		trpcsandbox.WithPermissionProfile(e.profile("")),
-	)
-	defer rt.Close()
-	ws, err := rt.CreateWorkspace(ctx, "probe", codeexecutor.WorkspacePolicy{})
+	sbRoot, err := e.resolvedSandboxRoot()
 	if err != nil {
 		preflight = err
-	} else if res, runErr := rt.RunProgram(ctx, ws, codeexecutor.RunProgramSpec{
-		Cmd:     "/bin/true",
-		Timeout: 20 * time.Second,
-	}); runErr != nil {
-		preflight = runErr
-	} else if res.ExitCode != 0 || res.TimedOut {
-		preflight = fmt.Errorf("sandbox probe exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	} else {
+		rt := trpcsandbox.NewRuntime(
+			trpcsandbox.WithWorkspaceRoot(sbRoot),
+			trpcsandbox.WithPermissionProfile(e.profile("")),
+		)
+		defer rt.Close()
+		ws, err := rt.CreateWorkspace(ctx, "probe", codeexecutor.WorkspacePolicy{})
+		if err != nil {
+			preflight = err
+		} else {
+			cmd, args, timeout := e.probeCommand()
+			if res, runErr := rt.RunProgram(ctx, ws, codeexecutor.RunProgramSpec{
+				Cmd:     cmd,
+				Args:    args,
+				Timeout: timeout,
+			}); runErr != nil {
+				preflight = runErr
+			} else if res.TimedOut {
+				preflight = fmt.Errorf("sandbox probe timed out after %s: %s", timeout, strings.TrimSpace(res.Stderr))
+			} else if res.ExitCode != 0 {
+				preflight = fmt.Errorf("sandbox probe exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return sandbox.Capabilities{}, err
@@ -210,11 +253,12 @@ func (e *commandExecutor) host(ctx context.Context, req sandbox.Request) (sandbo
 }
 
 func (e *commandExecutor) managed(ctx context.Context, req sandbox.Request) (sandbox.Result, error) {
-	if err := os.MkdirAll(e.sandboxRoot, 0o755); err != nil {
+	sbRoot, err := e.resolvedSandboxRoot()
+	if err != nil {
 		return sandbox.Result{}, agent.Wrap(agent.ErrSandboxUnavailable, "sandbox root", err)
 	}
 	rt := trpcsandbox.NewRuntime(
-		trpcsandbox.WithWorkspaceRoot(e.sandboxRoot),
+		trpcsandbox.WithWorkspaceRoot(sbRoot),
 		trpcsandbox.WithPermissionProfile(e.profile(req.Workspace)),
 		trpcsandbox.WithShellEnvironmentPolicy(e.envPolicy()),
 	)
@@ -311,12 +355,9 @@ func (e *commandExecutor) skillCodeExecutor(workspace string) (codeexecutor.Code
 	} else if e.platform == "windows" {
 		return nil, "", agent.Wrap(agent.ErrSandboxUnavailable, "skill", fmt.Errorf("managed skill execution is unavailable on windows"))
 	} else {
-		if err := os.MkdirAll(e.sandboxRoot, 0o755); err != nil {
+		sbRoot, err := e.resolvedSandboxRoot()
+		if err != nil {
 			return nil, "", agent.Wrap(agent.ErrSandboxUnavailable, "skill", err)
-		}
-		sbRoot := e.sandboxRoot
-		if resolved, err := coding.Resolve(sbRoot); err == nil {
-			sbRoot = resolved
 		}
 		exec = trpcsandbox.New(
 			trpcsandbox.WithWorkspaceRoot(sbRoot),

@@ -2,13 +2,17 @@ package trpcruntime
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
@@ -17,7 +21,9 @@ import (
 )
 
 func TestHookEventsTimeoutAndReadOnly(t *testing.T) {
-	requireLinuxSandbox(t)
+	if runtime.GOOS != "windows" {
+		requireManagedSandbox(t)
+	}
 	root := t.TempDir()
 	ws := filepath.Join(root, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -60,6 +66,17 @@ func TestHookEventsTimeoutAndReadOnly(t *testing.T) {
 	}
 	events := collect(t, h)
 	blob := eventBlob(events)
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(blob, "sandbox unavailable") {
+			t.Fatalf("expected windows managed hooks to report sandbox unavailable:\n%s", blob)
+		}
+		for _, name := range []string{"BeforeRun", "BeforeModel", "AfterModel", "BeforeTool", "AfterTool", "OnEvent", "AfterRun"} {
+			if _, err := os.Stat(filepath.Join(ws, name+".log")); !os.IsNotExist(err) {
+				t.Fatalf("windows managed hook wrote %s.log on host despite ErrSandboxUnavailable", name)
+			}
+		}
+		return
+	}
 	for _, want := range []string{"BeforeRun", "BeforeModel", "AfterModel", "AfterTool", "OnEvent", "AfterRun"} {
 		raw, err := os.ReadFile(filepath.Join(ws, want+".log"))
 		if err != nil {
@@ -215,14 +232,46 @@ func TestHooksFireOncePerLogicalEvent(t *testing.T) {
 	}
 }
 
-func TestHooksRunAgainAcrossSessions(t *testing.T) {
+func TestHookAppendHelper(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 3 || args[0] != "hook-append" {
+		return
+	}
+	lock := flock.New(args[1])
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	f, err := os.OpenFile(args[2], os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteString("hit\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+}
 
+func TestHooksRunAgainAcrossSessions(t *testing.T) {
 	root := t.TempDir()
 	ws := filepath.Join(root, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mgr := installHooks(t, root, "again", `[{"event":"BeforeTool","command":"flock","args":["-x","hits.lock","-c","echo hit >> hits.log"],"blocking":true}]`)
+	hookSpec, err := json.Marshal([]map[string]any{{
+		"event":    "BeforeTool",
+		"command":  os.Args[0],
+		"args":     []string{"-test.run=^TestHookAppendHelper$", "--", "hook-append", "hits.lock", "hits.log"},
+		"blocking": true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := installHooks(t, root, "again", string(hookSpec))
 	cfg := config.Default()
 	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
 	cfg.Workspace.Root = ws
