@@ -116,7 +116,13 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 	}
 	gen := generationConfig(rt.cfg)
 	gen.Stream = false
-	source, err := m.GenerateContent(ctx, &model.Request{Messages: append(messages, model.NewUserMessage(question)), GenerationConfig: gen})
+	callMeta := newModelCallMeta()
+	if owner != "" {
+		callMeta.setResponsesProtocol()
+	}
+	secrets := append(append([]string(nil), rt.secretSnapshot()...), key)
+	clean := func(s string) string { return redact.Text(s, secrets) }
+	source, err := m.GenerateContent(withModelCall(ctx, callMeta), &model.Request{Messages: append(messages, model.NewUserMessage(question)), GenerationConfig: gen})
 	if err != nil {
 		return answer, err
 	}
@@ -133,7 +139,7 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 				if answer.Text == "" {
 					return agent.SideAnswer{}, agent.ErrModel
 				}
-				answer.Text = redact.Text(answer.Text, append(append([]string(nil), rt.secretSnapshot()...), key))
+				answer.Text = clean(answer.Text)
 				return answer, nil
 			}
 			if r == nil {
@@ -145,8 +151,10 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 			if owner != "" && r.IsPartial {
 				continue
 			}
-			if u := publicUsage(r.Usage); u != nil {
-				answer.Usage = u
+			if !r.IsPartial {
+				if u := publicUsageForResponse(r, callMeta, "", clean); u != nil {
+					answer.Usage = u
+				}
 			}
 			for _, ch := range r.Choices {
 				if len(ch.Message.ToolCalls) > 0 {

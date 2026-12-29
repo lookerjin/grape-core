@@ -8,9 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,17 +24,6 @@ import (
 	infra "github.com/lookerjin/grape-core/model"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
-
-func testPNGBytes(t *testing.T) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
-	img.Set(0, 0, color.RGBA{R: 12, G: 34, B: 56, A: 255})
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
 
 func waitTaskTerminal(t *testing.T, host *TaskHost, user, id string) agent.Task {
 	t.Helper()

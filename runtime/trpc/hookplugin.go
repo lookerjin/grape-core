@@ -55,10 +55,18 @@ func (p *hookPlugin) beforeModel(ctx context.Context, args *model.BeforeModelArg
 	if err := p.dispatch(ctx, hooks.BeforeModel, `{"event":"BeforeModel"}`); err != nil {
 		return nil, err
 	}
-	return nil, nil
+	return &model.BeforeModelResult{Context: withModelCall(ctx, newModelCallMeta())}, nil
 }
 
 func (p *hookPlugin) afterModel(ctx context.Context, args *model.AfterModelArgs) (*model.AfterModelResult, error) {
+	if args != nil && args.Response != nil {
+		if meta := modelCallFrom(ctx); meta != nil {
+			meta.observeAfterNormalize(args.Response)
+			if st := stateFrom(ctx); st != nil {
+				st.bindResponse(args.Response, meta)
+			}
+		}
+	}
 	if args != nil && args.Response != nil && args.Response.IsPartial {
 		return nil, nil
 	}
@@ -119,6 +127,9 @@ func (p *hookPlugin) afterTool(ctx context.Context, args *tool.AfterToolArgs) (*
 func (p *hookPlugin) onEvent(ctx context.Context, inv *trpcagent.Invocation, evt *event.Event) (*event.Event, error) {
 	if evt != nil && evt.Response != nil && evt.IsPartial {
 		return evt, nil
+	}
+	if st := stateFrom(ctx); st != nil {
+		st.attachToolOutcomes(evt)
 	}
 	kind := ""
 	if evt != nil {

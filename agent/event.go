@@ -24,16 +24,38 @@ const (
 	EventRaw               EventKind = "raw"
 )
 
+// UsageModelStatus reports whether Usage.Model came from a verifiable provider response.
+type UsageModelStatus string
+
+const (
+	UsageModelReported UsageModelStatus = "reported"
+	UsageModelUnknown  UsageModelStatus = "unknown"
+)
+
+// PromptCacheAccounting describes whether PromptTokens includes prompt cache tokens.
+type PromptCacheAccounting string
+
+const (
+	PromptCacheAccountingUnknown   PromptCacheAccounting = "unknown"
+	PromptCacheAccountingInclusive PromptCacheAccounting = "inclusive"
+	PromptCacheAccountingExclusive PromptCacheAccounting = "exclusive"
+)
+
 // Usage is optional token accounting copied from the model response.
 type Usage struct {
 	// The pinned provider adapters cannot distinguish an omitted detail from an exact zero.
-	Source           string `json:"source,omitempty"`
-	CacheReadTokens  *int   `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens *int   `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  *int   `json:"reasoning_tokens,omitempty"`
-	PromptTokens     int    `json:"prompt_tokens,omitempty"`
-	CompletionTokens int    `json:"completion_tokens,omitempty"`
-	TotalTokens      int    `json:"total_tokens,omitempty"`
+	Source                string                `json:"source,omitempty"`
+	CallID                string                `json:"call_id,omitempty"`
+	ResponseID            string                `json:"response_id,omitempty"`
+	Model                 string                `json:"model,omitempty"`
+	ModelStatus           UsageModelStatus      `json:"model_status,omitempty"`
+	PromptCacheAccounting PromptCacheAccounting `json:"prompt_cache_accounting,omitempty"`
+	CacheReadTokens       *int                  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens      *int                  `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens       *int                  `json:"reasoning_tokens,omitempty"`
+	PromptTokens          int                   `json:"prompt_tokens,omitempty"`
+	CompletionTokens      int                   `json:"completion_tokens,omitempty"`
+	TotalTokens           int                   `json:"total_tokens,omitempty"`
 }
 
 // Event is one item in a run stream.
@@ -41,16 +63,17 @@ type Usage struct {
 // Sequence is a monotonic counter for this process-local run only. It does
 // not mean the event was persisted or can be replayed after a disconnect.
 type Event struct {
-	RunID      string          `json:"run_id"`
-	SessionID  string          `json:"session_id"`
-	AgentID    string          `json:"agent_id,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	TraceID    string          `json:"trace_id,omitempty"`
-	Kind       EventKind       `json:"kind"`
-	Sequence   uint64          `json:"sequence"`
-	Time       time.Time       `json:"time"`
-	Payload    json.RawMessage `json:"payload,omitempty"`
-	Usage      *Usage          `json:"usage,omitempty"`
+	RunID       string          `json:"run_id"`
+	SessionID   string          `json:"session_id"`
+	AgentID     string          `json:"agent_id,omitempty"`
+	ModelCallID string          `json:"model_call_id,omitempty"`
+	ToolCallID  string          `json:"tool_call_id,omitempty"`
+	TraceID     string          `json:"trace_id,omitempty"`
+	Kind        EventKind       `json:"kind"`
+	Sequence    uint64          `json:"sequence"`
+	Time        time.Time       `json:"time"`
+	Payload     json.RawMessage `json:"payload,omitempty"`
+	Usage       *Usage          `json:"usage,omitempty"`
 }
 
 // Terminal reports whether the event ends the run.
@@ -69,16 +92,28 @@ type TextPayload struct {
 	Partial bool   `json:"partial,omitempty"`
 }
 
+// Tool result status values distinguish structured tool outcomes when known.
+// An empty value means the tool did not report a structured outcome.
+const (
+	ToolStatusOK             = "ok"
+	ToolStatusResultError    = "result_error"
+	ToolStatusTransportError = "transport_error"
+)
+
 // ToolPayload describes a tool call or its result.
 //
 // Result and Arguments may be truncated. Truncated is set when the runtime
 // dropped bytes to keep the stream small.
+// Status and IsError are populated when a tool reports a structured outcome
+// (for example MCP tools). They remain empty and nil for stateless tools.
 type ToolPayload struct {
 	Name      string          `json:"name"`
 	CallID    string          `json:"call_id,omitempty"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	Result    json.RawMessage `json:"result,omitempty"`
 	Error     string          `json:"error,omitempty"`
+	Status    string          `json:"status,omitempty"`
+	IsError   *bool           `json:"is_error,omitempty"`
 	Truncated bool            `json:"truncated,omitempty"`
 }
 
@@ -153,9 +188,13 @@ type ErrorPayload struct {
 }
 
 // PermissionPayload is the body of a permission_request event.
+// It intentionally omits FileChangePreview bodies so preview contents do not
+// enter ordinary event streams or diagnostic journals.
 type PermissionPayload struct {
 	AgentID      string `json:"agent_id,omitempty"`
 	InvocationID string `json:"invocation_id,omitempty"`
+	ToolName     string `json:"tool_name,omitempty"`
+	ToolCallID   string `json:"tool_call_id,omitempty"`
 	ID           string `json:"id"`
 	Kind         string `json:"kind"`
 	Detail       string `json:"detail,omitempty"`
