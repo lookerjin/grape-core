@@ -7,6 +7,7 @@ import (
 
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/internal/redact"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 )
 
@@ -37,6 +38,7 @@ func (rt *Runtime) SessionHistory(ctx context.Context, userID, sessionID string,
 		if evt.Response == nil || evt.IsPartial || evt.IsRunnerCompletion() {
 			continue
 		}
+		outcomes := toolOutcomesFromEvent(&evt)
 		for ci, choice := range evt.Choices {
 			msg := choice.Message
 			if msg.Role == "" {
@@ -50,6 +52,13 @@ func (rt *Runtime) SessionHistory(ctx context.Context, userID, sessionID string,
 				}
 			}
 			row := agent.HistoryMessage{EventID: evt.ID, Time: evt.Timestamp, Author: clean(evt.Author), Role: string(msg.Role), Text: clean(text.String()), ToolID: clean(msg.ToolID), ToolName: clean(msg.ToolName)}
+			if msg.Role == model.RoleTool && msg.ToolID != "" {
+				if outcome, ok := outcomes[msg.ToolID]; ok {
+					row.ToolStatus = outcome.Status
+					row.ToolIsError = cloneBoolPtr(outcome.IsError)
+					row.ToolError = clean(outcome.Error)
+				}
+			}
 			if msg.Role == "user" {
 				for i, p := range msg.ContentParts {
 					if a, ok := attachmentPart(p); ok {

@@ -341,6 +341,34 @@ func (p HeaderPolicy) allowEnv(name string) error {
 	return fmt.Errorf("%w: env %s is not allowed for this plugin server", ErrCredentialDenied, name)
 }
 
+// CheckRef verifies that value is permitted under policy without reading files
+// or environment values.
+func CheckRef(value string, policy HeaderPolicy) error {
+	value = strings.TrimSpace(value)
+	switch {
+	case value == "":
+		return nil
+	case strings.HasPrefix(value, "file:"):
+		if policy.Plugin {
+			return fmt.Errorf("%w: plugin MCP servers cannot use file: references", ErrCredentialDenied)
+		}
+		return nil
+	case strings.HasPrefix(value, "env:"):
+		name := strings.TrimPrefix(value, "env:")
+		return policy.allowEnv(name)
+	default:
+		if err := checkRef(value); err != nil {
+			return err
+		}
+		for _, match := range interpolation.FindAllStringSubmatch(value, -1) {
+			if err := policy.allowEnv(match[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // ResolveRef expands one credential reference under policy.
 // A missing target is an error that names the reference and not a secret.
 // Plugin policy refuses file: without reading the file.

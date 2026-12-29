@@ -106,3 +106,28 @@ func TestStartupErrorSemanticsAndCredentialSentinels(t *testing.T) {
 		t.Fatalf("expected ErrCredentialDenied for plugin env:, got %v", err)
 	}
 }
+
+func TestCheckRefPolicy(t *testing.T) {
+	policy := HeaderPolicy{
+		Plugin:   true,
+		AllowEnv: map[string]struct{}{"ALLOWED_TOKEN": {}},
+	}
+	if err := CheckRef("env:ALLOWED_TOKEN", policy); err != nil {
+		t.Fatalf("allowed env rejected: %v", err)
+	}
+	if err := CheckRef("Bearer ${ALLOWED_TOKEN}", policy); err != nil {
+		t.Fatalf("allowed interpolation rejected: %v", err)
+	}
+	if err := CheckRef("file:/etc/passwd", policy); !errors.Is(err, ErrCredentialDenied) {
+		t.Fatalf("expected plugin file: ErrCredentialDenied, got %v", err)
+	}
+	if err := CheckRef("env:SECRET_TOKEN", policy); !errors.Is(err, ErrCredentialDenied) {
+		t.Fatalf("expected unlisted env: ErrCredentialDenied, got %v", err)
+	}
+	if err := CheckRef("Bearer ${SECRET_TOKEN}", policy); !errors.Is(err, ErrCredentialDenied) {
+		t.Fatalf("expected unlisted ${NAME} ErrCredentialDenied, got %v", err)
+	}
+	if err := CheckRef("plaintext", policy); err == nil {
+		t.Fatal("expected plaintext rejection")
+	}
+}
