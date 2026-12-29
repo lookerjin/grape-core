@@ -469,9 +469,12 @@ func (h *TaskHost) run(ctx context.Context, task agent.Task, req agent.RunReques
 	for range handle.Events() {
 	}
 	// The stream can close without the terminal when the runtime is closed.
-	// Status is the result after the run stops.
-	<-handle.(*runHandle).resultDone
-	status := handle.Status()
+	// Wait on context.Background so a cancelled task still settles its real
+	// execution status before persisting.
+	status, err := handle.Wait(context.Background())
+	if err != nil {
+		status = handle.Status()
+	}
 	switch status.Status {
 	case string(agent.EventCancelled):
 		task.Status = "cancelled"

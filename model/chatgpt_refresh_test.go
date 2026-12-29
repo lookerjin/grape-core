@@ -152,8 +152,8 @@ func TestChatGPTCredentialReadDoesNotLockRegistry(t *testing.T) {
 				t.Fatalf("credential read returned %v, want %v", err, want)
 			}
 			if !tc.cancelRead {
-				if status, err := owner.CredentialStatus(t.Context(), c.ID); status != "reauth_required" || err != nil {
-					t.Fatalf("signed-out connection is usable: %s, %v", status, err)
+				if status, err := owner.CredentialStatus(t.Context(), c.ID); status != "signed_out" || err != nil {
+					t.Fatalf("signed-out connection status = %q, %v; want signed_out", status, err)
 				}
 			}
 		})
@@ -291,8 +291,8 @@ func TestChatGPTCancelledRefreshKeepsRegistrationLocked(t *testing.T) {
 	if err := peer.SignOutChatGPT(t.Context(), c.ID); err != nil || revoked != "fixture-rotated-refresh" {
 		t.Fatalf("sign out did not revoke the replacement grant: %v", err)
 	}
-	if status, err := owner.CredentialStatus(t.Context(), c.ID); status != "reauth_required" || err != nil {
-		t.Fatalf("signed-out connection is usable: %s, %v", status, err)
+	if status, err := owner.CredentialStatus(t.Context(), c.ID); status != "signed_out" || err != nil {
+		t.Fatalf("signed-out connection status = %q, %v; want signed_out", status, err)
 	}
 	if _, err := owner.Resolve(t.Context(), opts.Scope, ref); !errors.Is(err, ErrReauth) || refreshes.Load() != 1 {
 		t.Fatalf("signed-out grant was restored: %v, refreshes=%d", err, refreshes.Load())

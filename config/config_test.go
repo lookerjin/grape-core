@@ -182,6 +182,163 @@ func TestNilBudgetDefaultsAndExplicitZeroStaysUnlimited(t *testing.T) {
 	}
 }
 
+func TestLoadPluginComponentsMergeAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	user := filepath.Join(dir, "user.yaml")
+	workspace := filepath.Join(dir, "workspace.yaml")
+	if err := os.WriteFile(user, []byte(`
+plugins:
+  enabled: [demo]
+  components:
+    demo/skill/review: false
+    demo/rule/style: false
+    demo/hook/hooks: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workspace, []byte(`
+plugins:
+  components:
+    demo/rule/style: true
+    demo/hook/hooks: false
+    demo/mcp/api: false
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		cfg, err := Load(user, workspace)
+		if err != nil {
+			t.Fatalf("load #%d: %v", i+1, err)
+		}
+		want := map[string]bool{
+			"demo/skill/review": false,
+			"demo/rule/style":   true,
+			"demo/hook/hooks":   false,
+			"demo/mcp/api":      false,
+		}
+		if len(cfg.Plugins.Components) != len(want) {
+			t.Fatalf("components %#v", cfg.Plugins.Components)
+		}
+		for k, v := range want {
+			got, ok := cfg.Plugins.Components[k]
+			if !ok || got != v {
+				t.Fatalf("component %q = (%v, %v), want (%v, true)", k, got, ok, v)
+			}
+		}
+	}
+
+	for _, bad := range []string{
+		"demo/skill",
+		"demo/unknown/review",
+		"../demo/skill/review",
+		"demo/skill/",
+		"/skill/review",
+		"demo/skill/ review",
+	} {
+		cfg := Default()
+		cfg.Plugins.Components = map[string]bool{bad: false}
+		if err := cfg.Validate(); err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+			t.Fatalf("expected invalid config for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestLoadMCPCredentialBindingAndValidation(t *testing.T) {
+	t.Setenv("TEST_MCP_BIND_SECRET", "super-secret-bind-value-99")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.yaml")
+	body := `
+mcp:
+  servers:
+    - name: alpha
+      transport: streamable
+      url: http://127.0.0.1:9001/mcp
+      credential_ref: env:TEST_MCP_BIND_SECRET
+      credential_binding:
+        server: alpha
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        scope: exact
+        credential_ref: env:TEST_MCP_BIND_SECRET
+  allow_plugin_servers:
+    - name: bundle/demo
+      credential_binding:
+        server: bundle/demo
+        transport: sse
+        endpoint: http://127.0.0.1:9002/sse
+        scope: origin
+        header_refs:
+          Authorization: env:TEST_MCP_BIND_SECRET
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 1 || cfg.MCP.Servers[0].CredentialBinding == nil {
+		t.Fatalf("missing server credential_binding: %+v", cfg.MCP.Servers)
+	}
+	b := cfg.MCP.Servers[0].CredentialBinding
+	if b.Server != "alpha" || b.Transport != "streamable" || b.Endpoint != "http://127.0.0.1:9001/mcp" || b.Scope != "exact" || b.CredentialRef != "env:TEST_MCP_BIND_SECRET" {
+		t.Fatalf("unexpected server binding: %+v", b)
+	}
+	grant, ok := cfg.MCP.AllowPluginServers.Get("bundle/demo")
+	if !ok || grant.CredentialBinding == nil || grant.CredentialBinding.HeaderRefs["Authorization"] != "env:TEST_MCP_BIND_SECRET" {
+		t.Fatalf("unexpected plugin grant binding: %+v", grant)
+	}
+	if red := cfg.RedactedYAML(); strings.Contains(red, "super-secret-bind-value-99") {
+		t.Fatalf("RedactedYAML leaked secret: %s", red)
+	}
+
+	// Reject raw secret in credential_binding and userinfo in endpoint.
+	for name, badYAML := range map[string]string{
+		"raw_secret": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        credential_ref: sk-plaintext
+`,
+		"bad_scope": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://127.0.0.1:9001/mcp
+        scope: wildcard
+`,
+		"userinfo_endpoint": `
+mcp:
+  servers:
+    - name: bad
+      url: http://127.0.0.1:9001/mcp
+      credential_binding:
+        server: bad
+        transport: streamable
+        endpoint: http://user:pass@127.0.0.1:9001/mcp
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), name+".yaml")
+			if err := os.WriteFile(p, []byte(badYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(p); err == nil || !agent.AsKind(err, agent.ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig for %s, got %v", name, err)
+			}
+		})
+	}
+}
+
 func TestSessionSummaryConfigDefaultsAndValidation(t *testing.T) {
 	cfg := Default()
 	if cfg.Context.Summary.Enabled {

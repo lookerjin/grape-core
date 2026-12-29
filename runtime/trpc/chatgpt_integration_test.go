@@ -429,6 +429,9 @@ func TestChatGPTRegistryAndRuntime(t *testing.T) {
 	if err := second.SignOutChatGPT(ctx, conn.ID); err != nil || revoked.Load() != 1 {
 		t.Fatal(err, revoked.Load())
 	}
+	if status, err := reg.CredentialStatus(ctx, conn.ID); err != nil || status != "signed_out" {
+		t.Fatalf("signed-out status: %q %v", status, err)
+	}
 	if _, err := reg.Discover(ctx, conn.ID); !errors.Is(err, infra.ErrReauth) {
 		t.Fatal(err)
 	}

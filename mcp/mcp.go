@@ -103,9 +103,10 @@ type Server struct {
 	Command       string            `json:"command,omitempty"`
 	Args          []string          `json:"args,omitempty"`
 	URL           string            `json:"url,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	CredentialRef string            `json:"credential_ref,omitempty"`
-	Enabled       bool              `json:"enabled"`
+	Headers           map[string]string  `json:"headers,omitempty"`
+	CredentialRef     string             `json:"credential_ref,omitempty"`
+	CredentialBinding *CredentialBinding `json:"credential_binding,omitempty"`
+	Enabled           bool               `json:"enabled"`
 	Timeout       time.Duration     `json:"timeout,omitempty"`
 	Source        string            `json:"source,omitempty"`
 	// Trust is "host" when the operator accepts an unconfined stdio process.
@@ -302,6 +303,9 @@ func validate(server Server) error {
 			return fmt.Errorf("server %s header %s: %w", server.Name, key, err)
 		}
 	}
+	if err := validateBindingSyntax(server.CredentialBinding); err != nil {
+		return fmt.Errorf("server %s: %w", server.Name, err)
+	}
 	return nil
 }
 
@@ -449,6 +453,7 @@ func ResolveHeaders(headers map[string]string, policy HeaderPolicy) (map[string]
 }
 
 func redact(server Server) Server {
+	server.CredentialBinding = server.CredentialBinding.Clone()
 	if len(server.Headers) == 0 {
 		return server
 	}

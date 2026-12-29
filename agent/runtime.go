@@ -51,7 +51,8 @@ type RunRequest struct {
 //
 // A consumer that reads Events until it closes sees exactly one terminal
 // event. Close, or the hold and idle deadlines, may close Events without
-// that event. Status reports execution and stream delivery separately. Cancel
+// that event. Status reports execution and stream delivery separately. Wait
+// blocks until execution produces a terminal RunStatus or ctx is done. Cancel
 // aborts the run. The context passed to Runtime.Start bounds the run.
 // Implementations must not detach the run onto context.Background.
 type RunHandle interface {
@@ -60,6 +61,13 @@ type RunHandle interface {
 	// Status reports the run result. It is pending until the run stops.
 	// Close can leave status pending with delivery abandoned until the runner stops.
 	Status() RunStatus
+	// Wait blocks until execution produces a terminal RunStatus or ctx is done.
+	// Run failure and cancellation are reported in RunStatus with a nil error;
+	// a non-nil error comes only from ctx and does not affect the run or other
+	// waiters. Already-settled handles return immediately. Wait does not
+	// guarantee that Events has delivered the terminal event or that all
+	// runtime resources have been released.
+	Wait(ctx context.Context) (RunStatus, error)
 	Cancel() error
 	// Close releases the event pump. It is safe to call more than once.
 	Close() error
@@ -261,6 +269,52 @@ type SessionHistoryPager interface {
 	SessionHistoryPage(ctx context.Context, userID, sessionID string, opts HistoryPageOptions) (HistoryPage, error)
 }
 
+// MaxSessionSearchLimit bounds the maximum results returned per search page.
+const MaxSessionSearchLimit = 100
+
+// MaxSessionSearchQueryBytes bounds the raw search query length in bytes.
+const MaxSessionSearchQueryBytes = 1024
+
+// MaxSessionSearchSnippetBytes bounds the redacted match snippet length in bytes.
+const MaxSessionSearchSnippetBytes = 256
+
+// SessionSearchOptions controls scoped full-text search across persisted user
+// and assistant message text. Limit defaults to 20 when zero and must not
+// exceed MaxSessionSearchLimit. SessionID optionally restricts search to one
+// session. Cursor continues from a previous SessionSearchPage.NextCursor.
+type SessionSearchOptions struct {
+	Query     string `json:"query"`
+	SessionID string `json:"session_id,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
+}
+
+// SessionSearchMatch identifies one matched public user or assistant message
+// with its session ID, stable event anchor, and bounded redacted snippet.
+type SessionSearchMatch struct {
+	SessionID string    `json:"session_id"`
+	EventID   string    `json:"event_id"`
+	Choice    int       `json:"choice,omitempty"`
+	Role      string    `json:"role"`
+	Author    string    `json:"author,omitempty"`
+	Time      time.Time `json:"time,omitempty"`
+	Snippet   string    `json:"snippet"`
+}
+
+// SessionSearchPage is one bounded page of session search matches ordered by
+// persisted event time descending, then persisted event row ID descending.
+type SessionSearchPage struct {
+	Matches    []SessionSearchMatch `json:"matches"`
+	NextCursor string               `json:"next_cursor,omitempty"`
+	HasMore    bool                 `json:"has_more"`
+}
+
+// SessionSearcher is an optional read-only capability of a Runtime for scoped
+// full-text search over persisted public user and assistant text.
+type SessionSearcher interface {
+	SearchSessions(ctx context.Context, userID string, opts SessionSearchOptions) (SessionSearchPage, error)
+}
+
 // HistoryMessage is a persisted conversation message in chronological order.
 type HistoryMessage struct {
 	Attachments []AttachmentInfo  `json:"attachments,omitempty"`
@@ -315,6 +369,37 @@ type SideAnswer struct {
 	Checkpoint string
 	Text       string
 	Usage      *Usage
+}
+
+// FileChangeStatus values report the persisted execution outcome of one
+// managed file write recorded in a Run.
+const (
+	FileChangeStatusApplied  = "applied"
+	FileChangeStatusFailed   = "failed"
+	FileChangeStatusPending  = "pending"
+	FileChangeStatusRestored = "restored"
+)
+
+// RunFileChange describes one recorded managed file write (save_file or
+// replace_content) within a Run, in execution order. Legacy records written
+// before after-image capture have HasAfter false and an empty Source.
+type RunFileChange struct {
+	Sequence     int64  `json:"sequence"`
+	RunID        string `json:"run_id"`
+	Root         string `json:"root"`
+	Path         string `json:"path"`
+	Source       string `json:"source,omitempty"`
+	BeforeDigest string `json:"before_digest"`
+	AfterDigest  string `json:"after_digest"`
+	Status       string `json:"status"`
+	HasAfter     bool   `json:"has_after"`
+}
+
+// RunFileChanges is the read-only list of managed file writes recorded for one Run.
+type RunFileChanges struct {
+	RunID         string          `json:"run_id"`
+	TrackingScope []string        `json:"tracking_scope"`
+	Changes       []RunFileChange `json:"changes,omitempty"`
 }
 
 // FileRestorePlan is bound to the session, checkpoint, change history and observed file versions.

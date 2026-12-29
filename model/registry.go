@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/agent"
@@ -143,7 +144,15 @@ func Open(o Options) (*Registry, error) {
    app TEXT, user TEXT, connection TEXT, model TEXT, PRIMARY KEY(app,user)
  );
  CREATE TABLE IF NOT EXISTS model_observations (
-   connection TEXT, model TEXT, observed TEXT, status TEXT, PRIMARY KEY(connection,model)
+   connection TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL,
+   observed TEXT NOT NULL, status TEXT NOT NULL,
+   PRIMARY KEY(connection,owner,model)
+ );
+ CREATE TABLE IF NOT EXISTS model_catalog_snapshots (
+   connection TEXT PRIMARY KEY, generation TEXT NOT NULL,
+   next_seq INTEGER NOT NULL, committed_seq INTEGER NOT NULL,
+   source TEXT NOT NULL, discovered_at TEXT NOT NULL,
+   models_json TEXT NOT NULL, owner TEXT NOT NULL
  );
  CREATE TABLE IF NOT EXISTS model_chatgpt_hosts (
    app TEXT PRIMARY KEY, host TEXT NOT NULL
@@ -278,15 +287,26 @@ func (r *Registry) List(ctx context.Context) ([]Connection, error) {
 	return out, rows.Err()
 }
 func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) error {
-	res, e := r.db.ExecContext(ctx, "UPDATE model_connections SET disabled=? WHERE app=? AND user=? AND id=?", !enabled, r.scope.App, r.scope.User, id)
+	tx, e := r.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	res, e := tx.ExecContext(ctx, "UPDATE model_connections SET disabled=? WHERE app=? AND user=? AND id=?", !enabled, r.scope.App, r.scope.User, id)
 	if e != nil {
 		return e
 	}
 	n, e := res.RowsAffected()
+	if e != nil {
+		return e
+	}
 	if n == 0 {
 		return ErrNotConfigured
 	}
-	return e
+	if _, e = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", id); e != nil {
+		return e
+	}
+	return tx.Commit()
 }
 
 type connectionReader interface {
@@ -312,6 +332,9 @@ func (r *Registry) Remove(ctx context.Context, id string) error {
 			return ErrCredentialUnavailable
 		}
 	}
+	if _, e = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", id); e != nil {
+		return e
+	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM model_observations WHERE connection=?", id); e != nil {
 		return e
 	}
@@ -329,6 +352,8 @@ type Binding struct {
 	Ref       Ref
 	Provider  Provider
 	key       string
+	owner     string
+	wireOwner *atomic.Pointer[string]
 	transport http.RoundTripper
 	chatGPT   bool
 }
@@ -338,6 +363,17 @@ func (b Binding) GoString() string { return b.String() }
 
 // APIKey is for a trusted native model constructor only.
 func (b Binding) NativeAPIKey(modelaccess.Native) string { return b.key }
+
+// ObservationOwner returns the opaque identity fingerprint of the credential
+// actually used by this binding. It never exposes credential material.
+func (b Binding) ObservationOwner(modelaccess.Native) string {
+	if b.wireOwner != nil {
+		if v := b.wireOwner.Load(); v != nil && *v != "" {
+			return *v
+		}
+	}
+	return b.owner
+}
 
 // IsChatGPT identifies the subscription policy associated with this binding.
 func (b Binding) IsChatGPT(modelaccess.Native) bool { return b.chatGPT }
@@ -362,52 +398,67 @@ func (r *Registry) ResolveBackground(ctx context.Context, scope Scope, ref Ref) 
 	return r.resolve(ctx, scope, ref, true)
 }
 func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background bool) (Binding, error) {
+	b, _, err := r.resolveWithOwner(ctx, scope, ref, background)
+	return b, err
+}
+func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, background bool) (Binding, string, error) {
 	var b Binding
 	if scope != r.scope || ref.ConnectionID == "" {
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
 	c, env, e := r.connection(ctx, r.db, ref.ConnectionID)
 	if e != nil {
-		return b, e
+		return b, "", e
 	}
 	if background && (c.Method == chatGPTMethod || c.Method == "oauth" && !c.AllowBackground) {
-		return b, agent.ErrPermissionDenied
+		return b, "", agent.ErrPermissionDenied
 	}
 	if c.Disabled {
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
-	var key string
+	var key, owner string
 	switch c.Method {
 	case "environment":
 		key = os.Getenv(env)
+		if key != "" {
+			owner = r.hashCatalogIdentity(key, "environment", c, env)
+		}
 	case "api_key":
 		key, e = r.store.Get(r.secretID(c.ID))
+		if e == nil && key != "" {
+			owner = r.hashCatalogIdentity(key, "api_key", c)
+		}
 	case "oauth":
-		key, e = r.accessToken(ctx, c)
+		key, owner, e = r.accessTokenWithOwner(ctx, c)
 	case chatGPTMethod:
-		key, e = r.chatGPTAccess(ctx, c)
+		key, owner, e = r.chatGPTAccessWithOwner(ctx, c)
 	default:
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
 	if e != nil {
 		if errors.Is(e, ErrReauth) || errors.Is(e, ErrPlanNotAuthorized) || ctx.Err() != nil {
-			return b, e
+			return b, "", e
 		}
-		return b, ErrCredentialUnavailable
+		return b, "", ErrCredentialUnavailable
 	}
 	if key == "" {
-		return b, ErrCredentialUnavailable
+		return b, "", ErrCredentialUnavailable
 	}
 	u, parseErr := url.Parse(c.Provider.Endpoint)
 	if parseErr != nil || !validEndpoint(c.Provider.Endpoint, r.local) {
-		return b, errors.New("invalid stored provider endpoint")
+		return b, "", errors.New("invalid stored provider endpoint")
 	}
 	nativeKey := key
 	if c.Method == "oauth" || c.Method == chatGPTMethod {
 		nativeKey = ""
 		key = ""
 	}
-	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, chatGPT: c.Method == chatGPTMethod, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
+	lastOwner := new(atomic.Pointer[string])
+	if owner != "" {
+		o := owner
+		lastOwner.Store(&o)
+	}
+	return Binding{Ref: ref, Provider: c.Provider, key: nativeKey, owner: owner, wireOwner: lastOwner, chatGPT: c.Method == chatGPTMethod, transport: roundTrip(func(q *http.Request) (*http.Response, error) {
 		if q.URL.Scheme != u.Scheme || !strings.EqualFold(q.URL.Host, u.Host) || q.URL.User != nil {
 			return nil, errors.New("credential target mismatch")
 		}
@@ -461,18 +512,29 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 		case Gemini:
 			q.Header.Set("X-Goog-Api-Key", key)
 		}
+		if c.Method == "api_key" || c.Method == "environment" {
+			o := owner
+			lastOwner.Store(&o)
+			recordDiscoveryOwner(q.Context(), owner)
+		}
 		if c.Method == "oauth" {
-			fresh, e := r.accessToken(q.Context(), c)
+			fresh, freshOwner, e := r.accessTokenWithOwner(q.Context(), c)
 			if e != nil {
 				return nil, e
 			}
+			o := freshOwner
+			lastOwner.Store(&o)
+			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
 		if c.Method == chatGPTMethod {
-			fresh, e := r.chatGPTAccess(q.Context(), c)
+			fresh, freshOwner, e := r.chatGPTAccessWithOwner(q.Context(), c)
 			if e != nil {
 				return nil, e
 			}
+			o := freshOwner
+			lastOwner.Store(&o)
+			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
 		res, e := http.DefaultTransport.RoundTrip(q)
@@ -522,7 +584,7 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 			}
 		}
 		return res, nil
-	})}, nil
+	})}, owner, nil
 }
 
 // SetDefault selects the connection for later runs of this principal.

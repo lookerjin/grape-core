@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -183,6 +184,11 @@ func (c Config) Validate() error {
 	default:
 		return agent.Invalid("plugins.conflict", fmt.Errorf("unsupported conflict policy %q", c.Plugins.Conflict))
 	}
+	for id := range c.Plugins.Components {
+		if err := checkPluginComponentID(id); err != nil {
+			return agent.Invalid("plugins.components", err)
+		}
+	}
 	for _, raw := range []string{c.Model.Timeout, c.Hooks.Timeout} {
 		if _, err := Duration(raw); err != nil {
 			return agent.Invalid("timeout", err)
@@ -199,6 +205,14 @@ func (c Config) Validate() error {
 			if err := checkHeaderValue(k, v); err != nil {
 				return err
 			}
+		}
+		if err := checkCredentialBinding(srv.CredentialBinding); err != nil {
+			return err
+		}
+	}
+	for _, grant := range c.MCP.AllowPluginServers {
+		if err := checkCredentialBinding(grant.CredentialBinding); err != nil {
+			return err
 		}
 	}
 	if c.Sandbox.Mode == "external" && strings.TrimSpace(c.Sandbox.Backend) == "" {
@@ -227,6 +241,52 @@ func checkHeaderValue(key, value string) error {
 		return nil
 	}
 	return agent.Invalid("mcp.headers."+key, fmt.Errorf("header values must be env:NAME, file:PATH, or ${NAME} references"))
+}
+
+func checkPluginComponentID(raw string) error {
+	parts := strings.SplitN(raw, "/", 3)
+	if len(parts) != 3 {
+		return fmt.Errorf("invalid plugin component id %q: expected <plugin>/<kind>/<name>", raw)
+	}
+	pluginName, kind, name := parts[0], parts[1], parts[2]
+	if pluginName == "" || strings.TrimSpace(pluginName) != pluginName || pluginName == "." || pluginName == ".." || strings.Contains(pluginName, `\`) {
+		return fmt.Errorf("invalid plugin component id %q: invalid plugin name", raw)
+	}
+	switch kind {
+	case "skill", "mcp", "hook", "rule", "command", "agent":
+	default:
+		return fmt.Errorf("invalid plugin component id %q: unsupported kind %q", raw, kind)
+	}
+	if name == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("invalid plugin component id %q: empty component name", raw)
+	}
+	return nil
+}
+
+func checkCredentialBinding(b *MCPCredentialBinding) error {
+	if b == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(b.Scope)) {
+	case "", "exact", "path_prefix", "origin":
+	default:
+		return agent.Invalid("mcp.credential_binding.scope", fmt.Errorf("unsupported scope %q", b.Scope))
+	}
+	if ep := strings.TrimSpace(b.Endpoint); ep != "" {
+		u, err := url.Parse(ep)
+		if err != nil || u.User != nil || u.Fragment != "" || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Hostname() == "" {
+			return agent.Invalid("mcp.credential_binding.endpoint", fmt.Errorf("endpoint must be an http or https URL without userinfo or fragment"))
+		}
+	}
+	if err := checkCredentialRef(b.CredentialRef); err != nil {
+		return err
+	}
+	for k, v := range b.HeaderRefs {
+		if err := checkHeaderValue(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateSummaryConfig(s SessionSummaryConfig) error {

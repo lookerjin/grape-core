@@ -300,7 +300,7 @@ func (rt *Runtime) applyManagedWrite(
 	if rt.turnDB == nil {
 		return d.ReplaceImage(change.Path, expectedBefore, change.After)
 	}
-	return rt.commitTrackedWrite(ctx, d, change, expectedBefore)
+	return rt.commitTrackedWrite(ctx, d, op, change, expectedBefore)
 }
 
 func (rt *Runtime) wrapManagedWriteErr(err error) error {

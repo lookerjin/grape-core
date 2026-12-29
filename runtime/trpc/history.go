@@ -28,6 +28,17 @@ var (
 	_ agent.SessionHistoryPager  = (*Runtime)(nil)
 )
 
+func choiceText(msg model.Message) string {
+	var text strings.Builder
+	text.WriteString(msg.Content)
+	for _, part := range msg.ContentParts {
+		if part.Text != nil {
+			text.WriteString(*part.Text)
+		}
+	}
+	return text.String()
+}
+
 // SessionHistory reads tRPC's persisted conversation, scoped to this app and user.
 func (rt *Runtime) SessionHistory(ctx context.Context, userID, sessionID string, eventLimit int) ([]agent.HistoryMessage, error) {
 	if eventLimit < 0 {
@@ -468,14 +479,7 @@ func projectHistoryEvents(events []event.Event, secrets []string) []agent.Histor
 			if msg.Role == "" {
 				continue
 			}
-			var text strings.Builder
-			text.WriteString(msg.Content)
-			for _, part := range msg.ContentParts {
-				if part.Text != nil {
-					text.WriteString(*part.Text)
-				}
-			}
-			row := agent.HistoryMessage{EventID: evt.ID, Time: evt.Timestamp, Author: clean(evt.Author), Role: string(msg.Role), Text: clean(text.String()), ToolID: clean(msg.ToolID), ToolName: clean(msg.ToolName)}
+			row := agent.HistoryMessage{EventID: evt.ID, Time: evt.Timestamp, Author: clean(evt.Author), Role: string(msg.Role), Text: clean(choiceText(msg)), ToolID: clean(msg.ToolID), ToolName: clean(msg.ToolName)}
 			if msg.Role == model.RoleTool && msg.ToolID != "" {
 				if outcome, ok := outcomes[msg.ToolID]; ok {
 					row.ToolStatus = outcome.Status

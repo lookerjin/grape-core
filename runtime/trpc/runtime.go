@@ -182,6 +182,7 @@ type Runtime struct {
 	hookRunner          *hooks.Runner
 	pluginHooks         []hooks.Spec
 	mcpServers          []mcp.Server
+	mcpGrants           mcp.GrantSet
 	resolved            plugin.Resolved
 	definitions         []plugin.Definition
 	pluginTools         map[string][]tool.Tool
@@ -220,6 +221,7 @@ type Runtime struct {
 
 // New validates options, opens SQLite, and builds a tRPC runner.
 func New(opts Options) (_ *Runtime, resultErr error) {
+	freezeDiagnosticsDefault()
 	startup := opts.StartupContext
 	if startup == nil {
 		startup = context.Background()
@@ -338,7 +340,7 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	sessOpts := []sqlitesession.ServiceOpt{
 		sqlitesession.WithEnableAsyncPersist(false),
 		sqlitesession.WithGetSessionHook(loadResponsesHistory),
-		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.observeTaskInputWrite),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.observeTaskInputWrite, rt.indexAppendedEvent),
 	}
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
@@ -358,6 +360,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs+";"+initSessionSummaryGuard); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}
+	if _, err := db.ExecContext(startup, initHistorySearch); err != nil {
+		return nil, agent.Wrap(agent.ErrSession, "history search", err)
+	}
 	if _, err := db.ExecContext(startup, initUsageLedgerStmt); err != nil {
 		return nil, agent.Wrap(agent.ErrUsageStorage, "init usage ledger", err)
 	}
@@ -369,6 +374,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
 	if opts.TurnCheckpoints {
 		if _, err := db.ExecContext(startup, initTurns+";"+initRecovery); err != nil {
+			return nil, err
+		}
+		if err := ensureFileChangeColumns(startup, db); err != nil {
 			return nil, err
 		}
 		rt.turnDB = db
@@ -1141,7 +1149,9 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 					evt.Payload = agent.MustPayload(body)
 				}
 				if modelResponded && evt.Kind == agent.EventCompleted || evt.Kind == agent.EventFailed && class == "model_not_found" {
-					_ = rt.registry.RecordResult(ctx, modelaccess.Native{}, *req.ModelRef, evt.Kind == agent.EventCompleted)
+					if selected != nil && selected.binding != nil {
+						_ = rt.registry.RecordResult(ctx, modelaccess.Native{}, *selected.binding, evt.Kind == agent.EventCompleted)
+					}
 				}
 			}
 			rt.finishSession(req.UserID, req.SessionID, runID, st, unlock)
@@ -1549,6 +1559,9 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_task_inputs WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete task inputs", err)
 	}
+	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_history_search_fts WHERE docid IN (SELECT id FROM session_events WHERE "+nativeSessionScope+")", rt.appName, userID, sessionID); err != nil {
+		return agent.Wrap(agent.ErrSession, "delete search index", err)
+	}
 	return nil
 }
 
@@ -1726,6 +1739,27 @@ func (h *runHandle) Status() agent.RunStatus {
 		return agent.RunStatus{Status: agent.StatusPending, Delivery: delivery}
 	}
 	return h.result
+}
+
+func (h *runHandle) Wait(ctx context.Context) (agent.RunStatus, error) {
+	if h == nil {
+		return agent.RunStatus{}, nil
+	}
+	if status := h.Status(); status.Status != agent.StatusPending {
+		return status, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.RunStatus{}, err
+	}
+	select {
+	case <-h.resultDone:
+		return h.Status(), nil
+	case <-ctx.Done():
+		return agent.RunStatus{}, ctx.Err()
+	}
 }
 
 // Close unblocks the event pump and drops events still buffered.
