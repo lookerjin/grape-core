@@ -767,3 +767,112 @@ func TestRunFileChangesRejectsMissingTurnCheckpointsOrEmptyRun(t *testing.T) {
 		t.Fatalf("expected ErrSession+sql.ErrNoRows, got %v", err)
 	}
 }
+
+func TestRunFileChangesWithApprovalPreviewVersionBindingAndOversizedGuard(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	resolvedWS, err := coding.Resolve(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte("v0\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "conflict.txt"), []byte("c0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oneMiB := strings.Repeat("a", coding.MaxImageBytes)
+	if err := os.WriteFile(filepath.Join(ws, "amp.txt"), []byte(oneMiB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := []model.ToolCall{
+		// 0: approved save_file -> recorded in grape_file_changes with source & after.
+		{ID: "a-save", Type: "function", Function: model.FunctionDefinitionParam{Name: "save_file", Arguments: []byte(`{"file_name":"doc.txt","contents":"v1\n","overwrite":true}`)}},
+		// 1: approved replace_content -> recorded in grape_file_changes with source & after.
+		{ID: "a-rep", Type: "function", Function: model.FunctionDefinitionParam{Name: "replace_content", Arguments: []byte(`{"file_name":"doc.txt","old_string":"v1","new_string":"v2","num_replacements":1}`)}},
+		// 2: external edit during approval wait -> version conflict before commitTrackedWrite (no row recorded).
+		{ID: "a-conflict", Type: "function", Function: model.FunctionDefinitionParam{Name: "save_file", Arguments: []byte(`{"file_name":"conflict.txt","contents":"stale\n","overwrite":true}`)}},
+		// 3: oversized amplification replace -> rejected before allocation & before commitTrackedWrite (no row recorded).
+		{ID: "a-amp", Type: "function", Function: model.FunctionDefinitionParam{Name: "replace_content", Arguments: []byte(`{"file_name":"amp.txt","old_string":"a","new_string":"` + strings.Repeat("b", 1024) + `","num_replacements":1048576}`)}},
+	}
+
+	step := 0
+	mdl := mockmodel.New("approval-tracked", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		if step >= len(calls) {
+			return &model.Response{Choices: []model.Choice{{Message: model.NewAssistantMessage("done")}}}, nil
+		}
+		call := calls[step]
+		step++
+		return &model.Response{Choices: []model.Choice{{
+			Message: model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{call}},
+		}}}, nil
+	})
+
+	cfg := testConfig(t)
+	cfg.Workspace.Root = ws
+	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+	cfg.Approvals.Required = true
+
+	var previews []*agent.FileChangePreview
+	rt, err := New(Options{
+		Config:          &cfg,
+		DataDir:         t.TempDir(),
+		Model:           mdl,
+		TurnCheckpoints: true,
+		Decider: agent.DeciderFunc(func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+			previews = append(previews, req.FileChange)
+			if req.FileChange != nil && req.FileChange.Path == "conflict.txt" {
+				if err := os.WriteFile(filepath.Join(ws, "conflict.txt"), []byte("external-newer\n"), 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+			return agent.Decision{ID: req.ID, Allow: true}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	h, err := rt.Start(ctx, agent.RunRequest{UserID: "u", SessionID: "s", Message: "run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect(t, h)
+	if h.Status().Status != "completed" {
+		t.Fatalf("unexpected run status: %+v", h.Status())
+	}
+	if len(previews) != 4 || !previews[0].Previewable || !previews[1].Previewable || !previews[2].Previewable || previews[3].Previewable || !previews[3].Truncated {
+		t.Fatalf("unexpected approval previews: %+v", previews)
+	}
+
+	// Only the two committed writes on doc.txt should appear in RunFileChanges.
+	got, err := rt.RunFileChanges(ctx, "u", "s", h.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Changes) != 2 {
+		t.Fatalf("expected 2 committed changes (excluding conflict and oversized), got %+v", got.Changes)
+	}
+	if got.Changes[0].Root != resolvedWS || got.Changes[0].Path != "doc.txt" || got.Changes[0].Source != "save_file" || got.Changes[0].Status != agent.FileChangeStatusApplied || !got.Changes[0].HasAfter {
+		t.Fatalf("unexpected change[0]: %+v", got.Changes[0])
+	}
+	if got.Changes[1].Root != resolvedWS || got.Changes[1].Path != "doc.txt" || got.Changes[1].Source != "replace_content" || got.Changes[1].Status != agent.FileChangeStatusApplied || !got.Changes[1].HasAfter {
+		t.Fatalf("unexpected change[1]: %+v", got.Changes[1])
+	}
+	b0, a0, ok0, err := rt.RunFileChangeImages(ctx, "u", "s", h.ID(), got.Changes[0].Sequence)
+	if err != nil || !ok0 || string(b0.Data) != "v0\n" || string(a0.Data) != "v1\n" {
+		t.Fatalf("change[0] images mismatch: before=%q after=%q ok=%v err=%v", b0.Data, a0.Data, ok0, err)
+	}
+	b1, a1, ok1, err := rt.RunFileChangeImages(ctx, "u", "s", h.ID(), got.Changes[1].Sequence)
+	if err != nil || !ok1 || string(b1.Data) != "v1\n" || string(a1.Data) != "v2\n" {
+		t.Fatalf("change[1] images mismatch: before=%q after=%q ok=%v err=%v", b1.Data, a1.Data, ok1, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(ws, "conflict.txt")); string(b) != "external-newer\n" {
+		t.Fatalf("conflict.txt overwritten: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(ws, "amp.txt")); string(b) != oneMiB {
+		t.Fatalf("amp.txt modified: len=%d", len(b))
+	}
+}
