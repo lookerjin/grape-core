@@ -152,8 +152,10 @@ type Runtime struct {
 	mcpOp               sync.Mutex
 	mcpMu               sync.RWMutex
 	secretMu            sync.RWMutex
+	usageWriteInit      sync.Once
+	usageWriteSem       chan struct{}
 	usageWriteMu        sync.Mutex
-	usageWriteErr       error
+	usageWriteStatus    agent.UsageWriteStatus
 	mcpVersion          uint64
 	lifetime            context.Context
 	cancelLifetime      context.CancelFunc

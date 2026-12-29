@@ -2,6 +2,7 @@ package trpcruntime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
 	infra "github.com/lookerjin/grape-core/model"
+	"github.com/mattn/go-sqlite3"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
@@ -727,24 +729,54 @@ func TestUsageLedgerRetentionDeletionAndCursorExpiration(t *testing.T) {
 	}
 }
 
+func errorTreeNodes(err error) int {
+	if err == nil {
+		return 0
+	}
+	count := 1
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range u.Unwrap() {
+			count += errorTreeNodes(child)
+		}
+	case interface{ Unwrap() error }:
+		count += errorTreeNodes(u.Unwrap())
+	}
+	return count
+}
+
 func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 	ctx := context.Background()
+	dataDir := t.TempDir()
 	cfg := quietConfig(t)
 	cfg.Model.Generation.Stream = boolPtr(false)
+	var emitZeroUsage atomic.Bool
 	mdl := mockmodel.New("fault-model", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		var u *model.Usage
+		if !emitZeroUsage.Load() {
+			u = &model.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20}
+		} else {
+			u = &model.Usage{}
+		}
 		return &model.Response{
 			ID:      "resp-fault",
 			Model:   "actual-fault",
 			Object:  model.ObjectTypeChatCompletion,
 			Choices: []model.Choice{{Message: model.NewAssistantMessage("answer-still-delivered")}},
-			Usage:   &model.Usage{PromptTokens: 15, CompletionTokens: 5, TotalTokens: 20},
+			Usage:   u,
 		}, nil
 	})
-	rt, err := New(Options{AppName: "fault-app", Config: &cfg, Model: mdl, DataDir: t.TempDir(), TurnCheckpoints: true})
+	rt, err := New(Options{AppName: "fault-app", Config: &cfg, Model: mdl, DataDir: dataDir, TurnCheckpoints: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
+
+	// Fresh runtime starts healthy with zero gaps.
+	initial := rt.UsageWriteStatus()
+	if initial.State != agent.UsageWriteHealthy || !initial.Healthy() || initial.HasGaps() || initial.FailedWrites != 0 || initial.ConsecutiveFailures != 0 || initial.Err() != nil || initial.LastFailureErr() != nil {
+		t.Fatalf("unexpected initial UsageWriteStatus: %+v", initial)
+	}
 
 	// Seed one valid turn so AskSide has a checkpoint.
 	h0, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s1", Message: "seed"})
@@ -752,12 +784,18 @@ func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = collect(t, h0)
-	if rt.UsageWriteErr() != nil {
-		t.Fatalf("unexpected write error before fault: %v", rt.UsageWriteErr())
+	seeded := rt.UsageWriteStatus()
+	if seeded.State != agent.UsageWriteHealthy || !seeded.Healthy() || seeded.HasGaps() || seeded.LastSuccessAt.IsZero() || seeded.Err() != nil {
+		t.Fatalf("unexpected write status after seed: %+v", seeded)
 	}
 
-	// Inject SQLite write fault on grape_usage_ledger.
-	if _, err := rt.nativeDB.ExecContext(ctx, `CREATE TRIGGER fail_usage_insert BEFORE INSERT ON grape_usage_ledger BEGIN SELECT RAISE(ABORT, 'usage disk full'); END`); err != nil {
+	// Inject SQLite write fault containing sensitive text and path in the raw DB message.
+	const rawTriggerSecret = "sk-trigger-secret-9999"
+	const rawTriggerPath = "/private/db/path/sessions.db"
+	if _, err := rt.nativeDB.ExecContext(ctx, fmt.Sprintf(
+		`CREATE TRIGGER fail_usage_insert BEFORE INSERT ON grape_usage_ledger BEGIN SELECT RAISE(ABORT, 'usage disk full %s %s'); END`,
+		rawTriggerSecret, rawTriggerPath,
+	)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -769,22 +807,54 @@ func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 	if events[len(events)-1].Kind != agent.EventCompleted {
 		t.Fatalf("run should still settle response on usage write error: %s", eventBlob(events))
 	}
-	var sawStorageErrEvent bool
+	var storageErrPayload string
 	for _, ev := range events {
 		if ev.Kind == agent.EventError && strings.Contains(string(ev.Payload), "usage_storage") {
-			sawStorageErrEvent = true
+			storageErrPayload = string(ev.Payload)
 		}
 	}
-	if !sawStorageErrEvent {
+	if storageErrPayload == "" {
 		t.Fatalf("expected usage_storage EventError in run stream: %s", eventBlob(events))
 	}
-	if err := rt.UsageWriteErr(); !errors.Is(err, agent.ErrUsageStorage) {
-		t.Fatalf("UsageWriteErr() = %v, want ErrUsageStorage", err)
+	for _, forbidden := range []string{rawTriggerSecret, rawTriggerPath, "usage disk full"} {
+		if strings.Contains(storageErrPayload, forbidden) {
+			t.Fatalf("usage_storage event leaked raw SQLite detail %q: %s", forbidden, storageErrPayload)
+		}
+	}
+	if !strings.Contains(storageErrPayload, string(agent.UsageWriteFailureConstraint)) {
+		t.Fatalf("usage_storage event missing sanitized category %q: %s", agent.UsageWriteFailureConstraint, storageErrPayload)
 	}
 
-	// AskSide under write fault still surfaces answer and records ErrUsageStorage without corrupting ledger.
-	if _, err := rt.AskSide(ctx, "alice", "s1", "side under fault", nil); err != nil {
-		t.Fatal(err)
+	// Reproduce 128 consecutive public AskSide failures under real SQLite fault:
+	// retained state and synthesized ErrUsageStorage must remain strictly bounded.
+	const askSideFailures = 128
+	for i := 0; i < askSideFailures; i++ {
+		if _, err := rt.AskSide(ctx, "alice", "s1", fmt.Sprintf("side under fault %d", i), nil); err != nil {
+			t.Fatalf("AskSide %d failed under usage write fault: %v", i, err)
+		}
+	}
+	const wantFailures = uint64(1 + askSideFailures)
+	failing := rt.UsageWriteStatus()
+	if failing.State != agent.UsageWriteFailing || failing.Healthy() || !failing.HasGaps() {
+		t.Fatalf("expected failing status after %d failures, got %+v", wantFailures, failing)
+	}
+	if failing.FailedWrites != wantFailures || failing.ConsecutiveFailures != wantFailures {
+		t.Fatalf("failure counters = (%d, %d), want (%d, %d)", failing.FailedWrites, failing.ConsecutiveFailures, wantFailures, wantFailures)
+	}
+	if failing.LastFailureCategory != agent.UsageWriteFailureConstraint || failing.LastFailureAt.IsZero() {
+		t.Fatalf("unexpected failure metadata: %+v", failing)
+	}
+	activeErr := failing.Err()
+	if !errors.Is(activeErr, agent.ErrUsageStorage) || !agent.AsKind(activeErr, agent.ErrUsageStorage) {
+		t.Fatalf("failing.Err() = %v, want ErrUsageStorage", activeErr)
+	}
+	if nodes := errorTreeNodes(activeErr); nodes > 3 {
+		t.Fatalf("error chain grew unbounded across %d failures: nodes=%d err=%v", wantFailures, nodes, activeErr)
+	}
+	for _, forbidden := range []string{rawTriggerSecret, rawTriggerPath, "usage disk full"} {
+		if strings.Contains(activeErr.Error(), forbidden) {
+			t.Fatalf("UsageWriteStatus.Err() leaked raw detail %q: %s", forbidden, activeErr.Error())
+		}
 	}
 
 	// Ledger still has only the 1 valid pre-fault record (atomic rollback, zero corruption).
@@ -793,10 +863,51 @@ func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 		t.Fatalf("during fault ledger corrupted: err=%v len=%d", err, len(duringFault.Records))
 	}
 
-	// Recover storage: drop trigger and confirm new turns persist cleanly.
+	// Remove SQLite write fault, then verify no-op/duplicate/unmeasured writes
+	// CANNOT masquerade as a healthy recovery.
 	if _, err := rt.nativeDB.ExecContext(ctx, `DROP TRIGGER fail_usage_insert`); err != nil {
 		t.Fatal(err)
 	}
+	lastSuccessBeforeNoOps := failing.LastSuccessAt
+
+	// (a) Unmeasured foreground run (all-zero usage) must NOT flip state to healthy.
+	emitZeroUsage.Store(true)
+	hZero, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s1", Message: "unmeasured"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = collect(t, hZero)
+	emitZeroUsage.Store(false)
+	if st := rt.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.ConsecutiveFailures != wantFailures || !st.LastSuccessAt.Equal(lastSuccessBeforeNoOps) {
+		t.Fatalf("unmeasured run falsely cleared failing state: %+v", st)
+	}
+
+	// (b) Duplicate (app_name, call_id) INSERT OR IGNORE (RowsAffected == 0) must NOT flip state to healthy.
+	if err := rt.recordUsage(ctx, duringFault.Records[0]); err != nil {
+		t.Fatalf("duplicate recordUsage returned error: %v", err)
+	}
+	if st := rt.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.ConsecutiveFailures != wantFailures || !st.LastSuccessAt.Equal(lastSuccessBeforeNoOps) {
+		t.Fatalf("duplicate no-op write falsely cleared failing state: %+v", st)
+	}
+
+	// (c) Direct zero-usage recordUsage with new CallID must NOT insert or flip state to healthy.
+	if err := rt.recordUsage(ctx, agent.UsageRecord{
+		UserID:    "alice",
+		SessionID: "s1",
+		Origin:    agent.UsageOriginForeground,
+		Usage:     agent.Usage{CallID: "zero-usage-call"},
+	}); err != nil {
+		t.Fatalf("zero-usage recordUsage returned error: %v", err)
+	}
+	if st := rt.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.ConsecutiveFailures != wantFailures || !st.LastSuccessAt.Equal(lastSuccessBeforeNoOps) {
+		t.Fatalf("direct zero-usage call falsely cleared failing state: %+v", st)
+	}
+	stillOne, err := rt.ListUsagePage(ctx, agent.UsageQueryOptions{UserID: "alice", Limit: 10})
+	if err != nil || len(stillOne.Records) != 1 || stillOne.Records[0].Seq != duringFault.Records[0].Seq {
+		t.Fatalf("no-op/duplicate calls mutated ledger: err=%v records=%+v", err, stillOne.Records)
+	}
+
+	// Genuine new write after recovery flips state to healthy while preserving historical gaps.
 	h2, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s1", Message: "recovered"})
 	if err != nil {
 		t.Fatal(err)
@@ -806,8 +917,54 @@ func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 	if err != nil || len(afterRecover.Records) != 2 {
 		t.Fatalf("after recover: err=%v len=%d", err, len(afterRecover.Records))
 	}
+	recovered := rt.UsageWriteStatus()
+	if recovered.State != agent.UsageWriteHealthy || !recovered.Healthy() || !recovered.HasGaps() {
+		t.Fatalf("expected healthy-with-gaps after recovery, got %+v", recovered)
+	}
+	if recovered.FailedWrites != wantFailures || recovered.ConsecutiveFailures != 0 {
+		t.Fatalf("after recover counters = (%d, %d), want (%d, 0)", recovered.FailedWrites, recovered.ConsecutiveFailures, wantFailures)
+	}
+	if recovered.LastFailureCategory != agent.UsageWriteFailureConstraint || recovered.LastFailureAt.IsZero() || recovered.LastSuccessAt.Before(recovered.LastFailureAt) {
+		t.Fatalf("unexpected recovery timestamps/category: %+v", recovered)
+	}
+	if recovered.Err() != nil {
+		t.Fatalf("recovered.Err() = %v, want nil", recovered.Err())
+	}
+	if !errors.Is(recovered.LastFailureErr(), agent.ErrUsageStorage) {
+		t.Fatalf("recovered.LastFailureErr() = %v, want ErrUsageStorage", recovered.LastFailureErr())
+	}
 
-	// Read/delete storage fault returns ErrUsageStorage directly.
+	// Verify in-memory lifecycle boundary: a fresh Runtime on the same DB reads
+	// persisted records but starts with clean in-memory write health.
+	freshRT, err := New(Options{AppName: "fault-app", Config: &cfg, Model: mdl, DataDir: dataDir, TurnCheckpoints: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPage, err := freshRT.ListUsagePage(ctx, agent.UsageQueryOptions{UserID: "alice", Limit: 10})
+	if err != nil || len(freshPage.Records) != 2 {
+		_ = freshRT.Close()
+		t.Fatalf("fresh runtime ListUsagePage: err=%v len=%d", err, len(freshPage.Records))
+	}
+	if st := freshRT.UsageWriteStatus(); st.State != agent.UsageWriteHealthy || !st.Healthy() || st.HasGaps() || st.FailedWrites != 0 || st.Err() != nil || st.LastFailureErr() != nil {
+		_ = freshRT.Close()
+		t.Fatalf("fresh runtime should not invent post-restart gap state: %+v", st)
+	}
+	if err := freshRT.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing call_id and missing table classify cleanly without losing prior gap counts.
+	if err := rt.recordUsage(ctx, agent.UsageRecord{
+		UserID: "alice",
+		Usage:  agent.Usage{PromptTokens: 1, TotalTokens: 1},
+	}); !errors.Is(err, agent.ErrUsageStorage) {
+		t.Fatalf("missing call_id: got %v, want ErrUsageStorage", err)
+	}
+	if st := rt.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.FailedWrites != wantFailures+1 || st.ConsecutiveFailures != 1 || st.LastFailureCategory != agent.UsageWriteFailureInvalid {
+		t.Fatalf("after missing call_id: %+v", st)
+	}
+
+	// Read/delete/prune storage fault returns ErrUsageStorage directly; write classifies as storage.
 	if _, err := rt.nativeDB.ExecContext(ctx, `DROP TABLE grape_usage_ledger`); err != nil {
 		t.Fatal(err)
 	}
@@ -819,6 +976,15 @@ func TestUsageLedgerStorageFailureHandling(t *testing.T) {
 	}
 	if _, err := rt.PruneUsage(ctx, time.Now().UTC()); !errors.Is(err, agent.ErrUsageStorage) {
 		t.Fatalf("PruneUsage on missing table: got %v, want ErrUsageStorage", err)
+	}
+	if err := rt.recordUsage(ctx, agent.UsageRecord{
+		UserID: "alice",
+		Usage:  agent.Usage{CallID: "after-drop", PromptTokens: 3, TotalTokens: 3},
+	}); !errors.Is(err, agent.ErrUsageStorage) {
+		t.Fatalf("recordUsage on missing table: got %v, want ErrUsageStorage", err)
+	}
+	if st := rt.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.FailedWrites != wantFailures+2 || st.ConsecutiveFailures != 2 || st.LastFailureCategory != agent.UsageWriteFailureStorage {
+		t.Fatalf("after missing table write: %+v", st)
 	}
 }
 
@@ -974,4 +1140,392 @@ func TestUsageLedgerCrossAppUserIsolationAndNoContentOrSecretLeak(t *testing.T) 
 			t.Fatalf("unexpected model in record: %+v", rec.Usage)
 		}
 	}
+}
+
+func TestUsageLedgerWriteHealthMultiOriginConcurrencyAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	ws := t.TempDir()
+	cfg := quietConfig(t)
+	cfg.Workspace.Root = ws
+	cfg.Workspace.Permission = agent.PermissionWorkspaceWrite
+	cfg.Approvals.Required = false
+	cfg.Model.Generation.Stream = boolPtr(false)
+
+	var rootCalls atomic.Int32
+	rootModel := mockmodel.New("root-health", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		// Delegate to subagent once when user message asks for delegation.
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == model.RoleUser && strings.Contains(last.Content, "delegate") {
+			n := rootCalls.Add(1)
+			return &model.Response{
+				ID:     fmt.Sprintf("root-call-%d", n),
+				Model:  "root-actual",
+				Object: model.ObjectTypeChatCompletion,
+				Choices: []model.Choice{{
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{{
+							Type: "function",
+							ID:   fmt.Sprintf("tc-%d", n),
+							Function: model.FunctionDefinitionParam{
+								Name:      "worker",
+								Arguments: []byte(`{"request":"do nested work"}`),
+							},
+						}},
+					},
+				}},
+				Usage: &model.Usage{PromptTokens: 20, CompletionTokens: 10, TotalTokens: 30},
+			}, nil
+		}
+		n := rootCalls.Add(1)
+		return &model.Response{
+			ID:      fmt.Sprintf("root-done-%d", n),
+			Model:   "root-actual",
+			Object:  model.ObjectTypeChatCompletion,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("root-ok")}},
+			Usage:   &model.Usage{PromptTokens: 12, CompletionTokens: 8, TotalTokens: 20},
+		}, nil
+	})
+	var workerCalls atomic.Int32
+	workerModel := mockmodel.New("worker-health", func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		n := workerCalls.Add(1)
+		return &model.Response{
+			ID:      fmt.Sprintf("worker-%d", n),
+			Model:   "worker-actual",
+			Object:  model.ObjectTypeChatCompletion,
+			Choices: []model.Choice{{Message: model.NewAssistantMessage("worker-ok")}},
+			Usage:   &model.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10},
+		}, nil
+	})
+
+	rt, err := New(Options{
+		AppName:         "multi-origin-health",
+		Config:          &cfg,
+		Model:           rootModel,
+		DataDir:         dataDir,
+		TurnCheckpoints: true,
+		Subagents: []SubagentSpec{{
+			Name:        "worker",
+			Instruction: "Reply briefly.",
+			Model:       workerModel,
+		}},
+		NestedReads: []NestedRead{{Agent: "worker", Tool: "*"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Separate app on the same SQLite DB keeps isolated status and ledger scope.
+	otherRT, err := New(Options{
+		AppName: "other-app-health",
+		Config:  &cfg,
+		Model:   workerModel,
+		DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherRT.Close()
+
+	host, err := NewTaskHost(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed checkpoint for AskSide.
+	seedHandle, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s-side", Workspace: ws, Message: "seed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = collect(t, seedHandle)
+	if st := rt.UsageWriteStatus(); !st.Healthy() || st.HasGaps() {
+		t.Fatalf("unexpected status after seed: %+v", st)
+	}
+
+	// Inject SQLite fault scoped ONLY to multi-origin-health app so otherRT stays unaffected.
+	if _, err := rt.nativeDB.ExecContext(ctx, `CREATE TRIGGER fail_multi_origin BEFORE INSERT ON grape_usage_ledger WHEN NEW.app_name = 'multi-origin-health' BEGIN SELECT RAISE(ABORT, 'multi-origin fault sk-secret-xyz'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Foreground + nested subagent under fault (2 root calls + 1 worker call = 3 failed writes).
+	hNested, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s-nested", Workspace: ws, Message: "please delegate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedEvents := collect(t, hNested)
+	if nestedEvents[len(nestedEvents)-1].Kind != agent.EventCompleted {
+		t.Fatalf("nested run failed: %s", eventBlob(nestedEvents))
+	}
+	var storageErrEvents int
+	for _, ev := range nestedEvents {
+		if ev.Kind == agent.EventError && strings.Contains(string(ev.Payload), "usage_storage") {
+			storageErrEvents++
+			if strings.Contains(string(ev.Payload), "sk-secret-xyz") {
+				t.Fatalf("nested usage_storage event leaked secret: %s", ev.Payload)
+			}
+		}
+	}
+	if storageErrEvents != 3 {
+		t.Fatalf("expected 3 usage_storage events (2 foreground + 1 nested), got %d", storageErrEvents)
+	}
+	if workerCalls.Load() != 1 {
+		t.Fatalf("expected nested worker model to execute once under fault, got %d", workerCalls.Load())
+	}
+
+	// 2) Background TaskHost task under fault (1 failed write).
+	bgTask, err := host.Start(agent.RunRequest{UserID: "alice", SessionID: "s-bg", Workspace: ws, Message: "bg under fault"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settledBG := waitForTaskStatus(t, host, "alice", bgTask.ID)
+	if settledBG.Status != "completed" {
+		t.Fatalf("background task failed under usage fault: %+v", settledBG)
+	}
+
+	// 3) AskSide under fault (1 failed write).
+	if _, err := rt.AskSide(ctx, "alice", "s-side", "side under fault", nil); err != nil {
+		t.Fatalf("AskSide failed under usage fault: %v", err)
+	}
+
+	stUnderFault := rt.UsageWriteStatus()
+	if stUnderFault.State != agent.UsageWriteFailing || stUnderFault.FailedWrites != 5 || stUnderFault.ConsecutiveFailures != 5 || stUnderFault.LastFailureCategory != agent.UsageWriteFailureConstraint {
+		t.Fatalf("expected 5 shared failures across foreground/nested/background/side, got %+v", stUnderFault)
+	}
+
+	// Other app runtime on the same DB remains completely healthy and isolated.
+	hOther, err := otherRT.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "other-s1", Workspace: ws, Message: "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = collect(t, hOther)
+	if otherSt := otherRT.UsageWriteStatus(); !otherSt.Healthy() || otherSt.HasGaps() || otherSt.FailedWrites != 0 {
+		t.Fatalf("other app status polluted by fault-app: %+v", otherSt)
+	}
+
+	// Clear fault and run concurrent writers (foreground, background, nested, AskSide)
+	// alongside concurrent ListUsagePage + UsageWriteStatus readers under -race.
+	if _, err := rt.nativeDB.ExecContext(ctx, `DROP TRIGGER fail_multi_origin`); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+	for r := 0; r < 3; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					_, _ = rt.ListUsagePage(ctx, agent.UsageQueryOptions{UserID: "alice", Limit: 10})
+					st := rt.UsageWriteStatus()
+					if st.State != agent.UsageWriteHealthy && st.State != agent.UsageWriteFailing {
+						t.Errorf("invalid concurrent write state: %+v", st)
+					}
+					if err := st.LastFailureErr(); !errors.Is(err, agent.ErrUsageStorage) {
+						t.Errorf("concurrent LastFailureErr lost ErrUsageStorage: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
+	// Concurrent wave across all 4 origins (post-recovery).
+	var writerWG sync.WaitGroup
+	// Foreground
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		h, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s-conc-fg", Workspace: ws, Message: "fg recover"})
+		if err != nil {
+			t.Errorf("concurrent fg start: %v", err)
+			return
+		}
+		_ = collect(t, h)
+	}()
+	// Foreground + nested subagent
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		h, err := rt.Start(ctx, agent.RunRequest{UserID: "alice", SessionID: "s-conc-nested", Workspace: ws, Message: "please delegate"})
+		if err != nil {
+			t.Errorf("concurrent nested start: %v", err)
+			return
+		}
+		_ = collect(t, h)
+	}()
+	// Background TaskHost
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		tk, err := host.Start(agent.RunRequest{UserID: "alice", SessionID: "s-conc-bg", Workspace: ws, Message: "bg recover"})
+		if err != nil {
+			t.Errorf("concurrent bg start: %v", err)
+			return
+		}
+		if res := waitForTaskStatus(t, host, "alice", tk.ID); res.Status != "completed" {
+			t.Errorf("concurrent bg failed: %+v", res)
+		}
+	}()
+	// AskSide (4 concurrent side questions)
+	for i := 0; i < 4; i++ {
+		writerWG.Add(1)
+		go func(idx int) {
+			defer writerWG.Done()
+			if _, err := rt.AskSide(ctx, "alice", "s-side", fmt.Sprintf("conc side %d", idx), nil); err != nil {
+				t.Errorf("concurrent AskSide %d: %v", idx, err)
+			}
+		}(i)
+	}
+	writerWG.Wait()
+
+	// Also stress concurrent direct recordUsage calls across a brief fault window
+	// followed by a deterministic post-recovery write to verify completion ordering
+	// and exact conservation (persisted + failed == attempted).
+	const burstWriters = 24
+	if _, err := rt.nativeDB.ExecContext(ctx, `CREATE TRIGGER fail_burst BEFORE INSERT ON grape_usage_ledger WHEN NEW.app_name = 'multi-origin-health' BEGIN SELECT RAISE(ABORT, 'burst fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	beforeBurst, _ := drainAllUsagePages(t, rt, agent.UsageQueryOptions{UserID: "alice", Limit: 50})
+	beforeBurstFailures := rt.UsageWriteStatus().FailedWrites
+
+	var burstWG sync.WaitGroup
+	for i := 0; i < burstWriters; i++ {
+		burstWG.Add(1)
+		go func(idx int) {
+			defer burstWG.Done()
+			if idx == burstWriters/2 {
+				_, _ = rt.nativeDB.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_burst`)
+			}
+			_ = rt.recordUsage(ctx, agent.UsageRecord{
+				UserID:    "alice",
+				SessionID: "s-burst",
+				Origin:    agent.UsageOriginForeground,
+				Usage:     agent.Usage{CallID: fmt.Sprintf("burst-%d", idx), PromptTokens: 1, TotalTokens: 1},
+			})
+		}(i)
+	}
+	burstWG.Wait()
+	// Ensure trigger is definitely dropped before final recovery write.
+	if _, err := rt.nativeDB.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_burst`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.recordUsage(ctx, agent.UsageRecord{
+		UserID:    "alice",
+		SessionID: "s-burst",
+		Origin:    agent.UsageOriginForeground,
+		Usage:     agent.Usage{CallID: "burst-final-healthy", PromptTokens: 2, TotalTokens: 2},
+	}); err != nil {
+		t.Fatalf("final post-recovery write failed: %v", err)
+	}
+
+	close(stopReaders)
+	wg.Wait()
+
+	finalStatus := rt.UsageWriteStatus()
+	if finalStatus.State != agent.UsageWriteHealthy || !finalStatus.Healthy() || !finalStatus.HasGaps() || finalStatus.ConsecutiveFailures != 0 || finalStatus.Err() != nil {
+		t.Fatalf("expected healthy-with-gaps after final recovery write, got %+v", finalStatus)
+	}
+	if !errors.Is(finalStatus.LastFailureErr(), agent.ErrUsageStorage) {
+		t.Fatalf("expected LastFailureErr to wrap ErrUsageStorage, got %v", finalStatus.LastFailureErr())
+	}
+
+	allRecords, _ := drainAllUsagePages(t, rt, agent.UsageQueryOptions{UserID: "alice", Limit: 50})
+	// Verify all 4 origins are present in persisted post-recovery records.
+	origins := map[agent.UsageOrigin]int{}
+	seenCallIDs := map[string]struct{}{}
+	for _, rec := range allRecords {
+		if _, dup := seenCallIDs[rec.Usage.CallID]; dup {
+			t.Fatalf("duplicate CallID persisted: %s", rec.Usage.CallID)
+		}
+		seenCallIDs[rec.Usage.CallID] = struct{}{}
+		origins[rec.Origin]++
+	}
+	for _, wantOrigin := range []agent.UsageOrigin{
+		agent.UsageOriginForeground,
+		agent.UsageOriginBackground,
+		agent.UsageOriginNested,
+		agent.UsageOriginSideQuestion,
+	} {
+		if origins[wantOrigin] == 0 {
+			t.Fatalf("missing persisted origin %q after recovery; got %+v", wantOrigin, origins)
+		}
+	}
+
+	// Conservation invariant for the burst + final write:
+	// every unique call was either persisted or counted in FailedWrites.
+	persistedDelta := uint64(len(allRecords) - len(beforeBurst))
+	failedDelta := finalStatus.FailedWrites - beforeBurstFailures
+	if persistedDelta+failedDelta != burstWriters+1 {
+		t.Fatalf("burst accounting mismatch: persistedDelta=%d + failedDelta=%d != %d", persistedDelta, failedDelta, burstWriters+1)
+	}
+}
+
+func TestClassifyUsageWriteErrSanitizedCategories(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want agent.UsageWriteFailureCategory
+	}{
+		{"nil", nil, agent.UsageWriteFailureNone},
+		{"deadline", context.DeadlineExceeded, agent.UsageWriteFailureTimeout},
+		{"canceled", context.Canceled, agent.UsageWriteFailureTimeout},
+		{"conn_done", sql.ErrConnDone, agent.UsageWriteFailureUnavailable},
+		{"sqlite_busy", sqlite3.Error{Code: sqlite3.ErrBusy}, agent.UsageWriteFailureBusy},
+		{"sqlite_locked", sqlite3.Error{Code: sqlite3.ErrLocked}, agent.UsageWriteFailureBusy},
+		{"sqlite_readonly", sqlite3.Error{Code: sqlite3.ErrReadonly}, agent.UsageWriteFailureReadOnly},
+		{"sqlite_perm", sqlite3.Error{Code: sqlite3.ErrPerm}, agent.UsageWriteFailureReadOnly},
+		{"sqlite_full", sqlite3.Error{Code: sqlite3.ErrFull}, agent.UsageWriteFailureFull},
+		{"sqlite_io", sqlite3.Error{Code: sqlite3.ErrIoErr}, agent.UsageWriteFailureIO},
+		{"sqlite_corrupt", sqlite3.Error{Code: sqlite3.ErrCorrupt}, agent.UsageWriteFailureCorrupt},
+		{"sqlite_notadb", sqlite3.Error{Code: sqlite3.ErrNotADB}, agent.UsageWriteFailureCorrupt},
+		{"sqlite_constraint", sqlite3.Error{Code: sqlite3.ErrConstraint}, agent.UsageWriteFailureConstraint},
+		{"sqlite_abort", sqlite3.Error{Code: sqlite3.ErrAbort}, agent.UsageWriteFailureAborted},
+		{"sqlite_cantopen", sqlite3.Error{Code: sqlite3.ErrCantOpen}, agent.UsageWriteFailureUnavailable},
+		{"sqlite_generic", sqlite3.Error{Code: sqlite3.ErrError}, agent.UsageWriteFailureStorage},
+		{"wrapped_errno", fmt.Errorf("wrap: %w", sqlite3.ErrFull), agent.UsageWriteFailureFull},
+		{"other", errors.New("raw secret /tmp/db"), agent.UsageWriteFailureStorage},
+	}
+	for _, tc := range cases {
+		if got := classifyUsageWriteErr(tc.err); got != tc.want {
+			t.Errorf("%s: classifyUsageWriteErr(%v) = %q, want %q", tc.name, tc.err, got, tc.want)
+		}
+	}
+
+	// Nil runtime and nil DB fail cleanly without panicking.
+	var nilRT *Runtime
+	if err := nilRT.recordUsage(context.Background(), agent.UsageRecord{Usage: agent.Usage{CallID: "c1", TotalTokens: 1}}); !errors.Is(err, agent.ErrUsageStorage) {
+		t.Fatalf("nil runtime recordUsage = %v, want ErrUsageStorage", err)
+	}
+	if st := nilRT.UsageWriteStatus(); !st.Healthy() || st.HasGaps() {
+		t.Fatalf("nil runtime UsageWriteStatus = %+v", st)
+	}
+	bareRT := &Runtime{}
+	if err := bareRT.recordUsage(context.Background(), agent.UsageRecord{Usage: agent.Usage{CallID: "c1", TotalTokens: 1}}); !errors.Is(err, agent.ErrUsageStorage) {
+		t.Fatalf("bare runtime recordUsage = %v, want ErrUsageStorage", err)
+	}
+	if st := bareRT.UsageWriteStatus(); st.State != agent.UsageWriteFailing || st.LastFailureCategory != agent.UsageWriteFailureUnavailable || st.FailedWrites != 1 {
+		t.Fatalf("bare runtime UsageWriteStatus = %+v", st)
+	}
+
+	// UsageWriteStatus must never block on an in-flight serialized write slot.
+	sem := bareRT.usageWriteSlot()
+	sem <- struct{}{}
+	done := make(chan agent.UsageWriteStatus, 1)
+	go func() { done <- bareRT.UsageWriteStatus() }()
+	select {
+	case st := <-done:
+		if st.State != agent.UsageWriteFailing || st.FailedWrites != 1 {
+			<-sem
+			t.Fatalf("unexpected non-blocking UsageWriteStatus: %+v", st)
+		}
+	case <-time.After(time.Second):
+		<-sem
+		t.Fatal("UsageWriteStatus blocked while write slot was held")
+	}
+	<-sem
 }

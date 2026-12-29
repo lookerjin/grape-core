@@ -154,14 +154,12 @@ func (rt *Runtime) AskSide(ctx context.Context, user, id, question string, ref *
 			if !r.IsPartial {
 				if u := publicUsageForResponse(r, callMeta, "", clean); u != nil {
 					answer.Usage = u
-					if recErr := rt.recordUsage(ctx, agent.UsageRecord{
+					_ = rt.recordUsage(ctx, agent.UsageRecord{
 						UserID:    user,
 						SessionID: id,
 						Origin:    agent.UsageOriginSideQuestion,
 						Usage:     *u,
-					}); recErr != nil {
-						rt.noteUsageWriteErr(recErr)
-					}
+					})
 				}
 			}
 			for _, ch := range r.Choices {
