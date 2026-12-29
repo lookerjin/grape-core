@@ -20,6 +20,7 @@ type Change struct {
 	before  map[string]Record
 	after   map[string]Record
 	remove  string
+	stage   *stageState
 }
 
 // PrepareChange proposes an enabled flag change, or uninstalls name when
@@ -56,10 +57,57 @@ func (c *Change) List() ([]Record, error) {
 	return records, nil
 }
 
+// Record returns the target record for a staged install or update change.
+func (c *Change) Record() (Record, bool) {
+	if c == nil || c.stage == nil {
+		return Record{}, false
+	}
+	c.stage.mu.Lock()
+	defer c.stage.mu.Unlock()
+	return cloneRecord(c.stage.candidate), true
+}
+
+// Candidate returns the staged candidate view for a staged install or update.
+func (c *Change) Candidate() (StagedCandidate, bool) {
+	if c == nil || c.stage == nil {
+		return StagedCandidate{}, false
+	}
+	c.stage.mu.Lock()
+	defer c.stage.mu.Unlock()
+	cand := StagedCandidate{
+		StagingDir:   c.stage.staging,
+		Record:       cloneRecord(c.stage.candidate),
+		StagedRecord: cloneRecord(c.stage.stagedRecord),
+	}
+	if c.stage.previous != nil {
+		p := cloneRecord(*c.stage.previous)
+		cand.Previous = &p
+	}
+	return cand, true
+}
+
+// Discard removes any uncommitted staging directory associated with this Change.
+// It is a safe no-op after Commit or on metadata-only changes.
+func (c *Change) Discard() error {
+	if c == nil || c.stage == nil {
+		return nil
+	}
+	c.stage.mu.Lock()
+	defer c.stage.mu.Unlock()
+	if c.stage.committed || c.stage.discarded {
+		return nil
+	}
+	c.stage.discarded = true
+	return os.RemoveAll(c.stage.staging)
+}
+
 // Commit publishes the metadata only if the install store is still the one
 // used to prepare the candidate. For uninstall it returns a reclaim function
 // to call after the previous runtime has released the bundle.
 func (c *Change) Commit() (func() error, error) {
+	if c.stage != nil {
+		return c.commitStaged()
+	}
 	m := c.manager
 	lock, err := m.lockWrites()
 	if err != nil {

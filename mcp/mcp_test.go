@@ -65,3 +65,28 @@ type ConnectorFunc func(context.Context, Server) (Status, error)
 func (f ConnectorFunc) Connect(ctx context.Context, server Server) (Status, error) {
 	return f(ctx, server)
 }
+
+func TestCheckRefPolicy(t *testing.T) {
+	policy := HeaderPolicy{
+		Plugin:   true,
+		AllowEnv: map[string]struct{}{"ALLOWED_TOKEN": {}},
+	}
+	if err := CheckRef("env:ALLOWED_TOKEN", policy); err != nil {
+		t.Fatalf("allowed env rejected: %v", err)
+	}
+	if err := CheckRef("Bearer ${ALLOWED_TOKEN}", policy); err != nil {
+		t.Fatalf("allowed interpolation rejected: %v", err)
+	}
+	if err := CheckRef("file:/etc/passwd", policy); err == nil {
+		t.Fatal("expected plugin file: rejection")
+	}
+	if err := CheckRef("env:SECRET_TOKEN", policy); err == nil {
+		t.Fatal("expected unlisted env: rejection")
+	}
+	if err := CheckRef("Bearer ${SECRET_TOKEN}", policy); err == nil {
+		t.Fatal("expected unlisted ${NAME} rejection")
+	}
+	if err := CheckRef("plaintext", policy); err == nil {
+		t.Fatal("expected plaintext rejection")
+	}
+}
