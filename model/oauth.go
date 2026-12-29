@@ -143,6 +143,8 @@ func (r *Registry) saveLogin(ctx context.Context, p OAuthProvider, label, nonce 
 	if errors.Is(err, ErrNotConfigured) {
 		c = Connection{ID: uuid.NewString(), Provider: p.provider, Label: label, Method: "oauth"}
 		_, err = tx.ExecContext(ctx, `INSERT INTO model_connections(app,user,id,label,provider,endpoint,protocol,method,env,registration,subject) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.scope.App, r.scope.User, c.ID, label, p.provider.ID, p.provider.Endpoint, p.provider.Protocol, "oauth", "", p.registration(), identity.Sub)
+	} else if err == nil {
+		_, err = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID)
 	}
 	if err != nil {
 		return Connection{}, err
@@ -209,6 +211,9 @@ func (r *Registry) accessToken(ctx context.Context, c Connection) (string, error
 		b, _ := json.Marshal(cred)
 		if r.store.Set(key, string(b)) != nil {
 			return "", ErrCredentialUnavailable
+		}
+		if _, delErr := tx.ExecContext(context.Background(), "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID); delErr == nil {
+			_ = tx.Commit()
 		}
 		return "", ErrReauth
 	}

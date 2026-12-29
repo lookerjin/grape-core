@@ -112,7 +112,7 @@ func prepareChatGPTRequest(q *http.Request) error {
 	return nil
 }
 
-func chatGPTModels(data []byte, known []AccountModel) ([]AccountModel, error) {
+func chatGPTCatalogEntries(data []byte) ([]catalogEntry, error) {
 	var list struct {
 		Models []struct {
 			Slug        string `json:"slug"`
@@ -123,12 +123,8 @@ func chatGPTModels(data []byte, known []AccountModel) ([]AccountModel, error) {
 	if json.Unmarshal(data, &list) != nil || list.Models == nil {
 		return nil, errors.New("invalid ChatGPT model catalog")
 	}
-	observed := make(map[string]AccountModel, len(known))
-	for _, m := range known {
-		observed[m.ID] = m
-	}
 	seen := make(map[string]bool)
-	out := make([]AccountModel, 0, len(list.Models))
+	out := make([]catalogEntry, 0, len(list.Models))
 	for _, m := range list.Models {
 		if m.Visibility != "list" || seen[m.Slug] {
 			continue
@@ -136,12 +132,7 @@ func chatGPTModels(data []byte, known []AccountModel) ([]AccountModel, error) {
 		if strings.TrimSpace(m.Slug) == "" || strings.TrimSpace(m.DisplayName) == "" || len(m.Slug) > 200 || len(m.DisplayName) > 200 {
 			return nil, errors.New("invalid ChatGPT model listing")
 		}
-		item, ok := observed[m.Slug]
-		if !ok {
-			item = AccountModel{ID: m.Slug, Availability: "unknown", Source: "provider"}
-		}
-		item.DisplayName = m.DisplayName
-		out = append(out, item)
+		out = append(out, catalogEntry{ID: m.Slug, DisplayName: m.DisplayName})
 		seen[m.Slug] = true
 	}
 	return out, nil

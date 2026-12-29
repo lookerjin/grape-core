@@ -2,17 +2,27 @@ package model
 
 import (
 	"context"
-
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/internal/modelaccess"
 )
+
+// ErrDiscoveryUnsupported reports that a connection's protocol has no model listing endpoint.
+var ErrDiscoveryUnsupported = errors.New("model discovery not supported for this connection")
 
 // AccountModel is local to one connection. Discovery alone leaves availability unknown.
 type AccountModel struct {
@@ -21,13 +31,36 @@ type AccountModel struct {
 	DisplayName              string
 }
 
+// AccountCatalog is the locally persisted model discovery snapshot for one connection.
+// Reading it never contacts the network or rotates tokens, and never authorizes inference.
+// Status is "unsupported", "none", or "ready". A "ready" snapshot matches the connection's
+// current local credential identity (including a successful empty list when DiscoveredAt is set),
+// but does not imply live online verification or inference authorization.
+type AccountCatalog struct {
+	Status       string
+	Source       string
+	DiscoveredAt time.Time
+	Models       []AccountModel
+}
+
+type catalogEntry struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name,omitempty"`
+}
+
 // Models lists last observed model selections without contacting the provider.
 func (r *Registry) Models(ctx context.Context, id string) ([]AccountModel, error) {
 	_, _, e := r.connection(ctx, r.db, id)
 	if e != nil {
 		return nil, e
 	}
-	rows, e := r.db.QueryContext(ctx, "SELECT model,status,observed FROM model_observations WHERE connection=? ORDER BY model", id)
+	return r.observations(ctx, r.db, id)
+}
+
+func (r *Registry) observations(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, id string) ([]AccountModel, error) {
+	rows, e := db.QueryContext(ctx, "SELECT model,status,observed FROM model_observations WHERE connection=? ORDER BY model", id)
 	if e != nil {
 		return nil, e
 	}
@@ -59,27 +92,313 @@ func (r *Registry) RecordResult(ctx context.Context, _ modelaccess.Native, ref R
 	return e
 }
 
-// Discover queries the connection's models endpoint and merges local observations.
+func (r *Registry) supportsDiscovery(c Connection) bool {
+	return c.Method == "oauth" || c.Method == chatGPTMethod || c.Provider.Protocol == Chat || c.Provider.Protocol == Responses
+}
+
+func (r *Registry) catalogOwner(ctx context.Context, db connectionReader, c Connection, env string) (string, error) {
+	hashIdentity := func(secret string, parts ...string) string {
+		data, _ := json.Marshal(parts)
+		if secret != "" {
+			mac := hmac.New(sha256.New, []byte(secret))
+			_, _ = mac.Write(data)
+			return hex.EncodeToString(mac.Sum(nil))
+		}
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	switch c.Method {
+	case "environment":
+		secret := os.Getenv(env)
+		if secret == "" {
+			return "", ErrCredentialUnavailable
+		}
+		return hashIdentity(secret, "environment", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), env), nil
+	case "api_key":
+		secret, err := r.store.Get(r.secretID(c.ID))
+		if err != nil || secret == "" {
+			return "", ErrCredentialUnavailable
+		}
+		return hashIdentity(secret, "api_key", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol)), nil
+	case "oauth":
+		p, ok := r.oauth[c.Provider.ID]
+		if !ok || p.provider != c.Provider {
+			return "", ErrReauth
+		}
+		var registration, subject string
+		if err := db.QueryRowContext(ctx, "SELECT registration,subject FROM model_connections WHERE id=? AND app=? AND user=?", c.ID, r.scope.App, r.scope.User).Scan(&registration, &subject); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", ErrNotConfigured
+			}
+			return "", err
+		}
+		raw, err := r.store.Get(r.secretID(c.ID))
+		if err != nil || raw == "" {
+			return "", ErrCredentialUnavailable
+		}
+		var cred credential
+		if json.Unmarshal([]byte(raw), &cred) != nil || cred.Registration != p.registration() || cred.Registration != registration || cred.Reauth || cred.Token == nil {
+			return "", ErrReauth
+		}
+		if !cred.Token.Valid() && cred.Token.RefreshToken == "" {
+			return "", ErrReauth
+		}
+		return hashIdentity("", "oauth", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), registration, subject), nil
+	case chatGPTMethod:
+		if r.chatGPT == nil || c.Provider != r.chatGPT.provider.provider {
+			return "", ErrReauth
+		}
+		saved, err := r.readChatGPT(c.ID)
+		if err != nil {
+			return "", err
+		}
+		switch saved.status() {
+		case "ready":
+		case "refresh_required":
+			if saved.VerifyAt.IsZero() && saved.RefreshToken == "" {
+				return "", ErrReauth
+			}
+		case "sharing_disabled":
+			return "", ErrPlanNotAuthorized
+		default:
+			return "", ErrReauth
+		}
+		return hashIdentity("", chatGPTMethod, r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), saved.ClientID, saved.Subject, saved.Revision), nil
+	default:
+		return "", ErrNotConfigured
+	}
+}
+
+func (r *Registry) projectCatalogModels(ctx context.Context, id string, entries []catalogEntry) ([]AccountModel, error) {
+	known, err := r.observations(ctx, r.db, id)
+	if err != nil {
+		return nil, err
+	}
+	observed := make(map[string]AccountModel, len(known))
+	for _, v := range known {
+		observed[v.ID] = v
+	}
+	out := make([]AccountModel, 0, len(entries))
+	for _, entry := range entries {
+		item, ok := observed[entry.ID]
+		if !ok {
+			item = AccountModel{ID: entry.ID, Availability: "unknown", Source: "provider"}
+		}
+		item.DisplayName = entry.DisplayName
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// AccountCatalog reads the last locally persisted discovery snapshot without contacting the
+// network or rotating tokens. It fails closed when the connection is disabled, unauthorized,
+// or bound to a different credential identity.
+func (r *Registry) AccountCatalog(ctx context.Context, id string) (AccountCatalog, error) {
+	c, env, err := r.connection(ctx, r.db, id)
+	if err != nil {
+		return AccountCatalog{}, err
+	}
+	if !r.supportsDiscovery(c) {
+		return AccountCatalog{Status: "unsupported"}, nil
+	}
+	if c.Disabled {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	owner, err := r.catalogOwner(ctx, r.db, c, env)
+	if err != nil {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	var source, discoveredRaw, modelsJSON, savedOwner string
+	err = r.db.QueryRowContext(ctx,
+		"SELECT source,discovered_at,models_json,owner FROM model_catalog_snapshots WHERE connection=?",
+		c.ID,
+	).Scan(&source, &discoveredRaw, &modelsJSON, &savedOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	if err != nil {
+		return AccountCatalog{}, err
+	}
+	if discoveredRaw == "" || subtle.ConstantTimeCompare([]byte(savedOwner), []byte(owner)) != 1 {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	discoveredAt, err := time.Parse(time.RFC3339Nano, discoveredRaw)
+	if err != nil {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	var entries []catalogEntry
+	if err := json.Unmarshal([]byte(modelsJSON), &entries); err != nil {
+		return AccountCatalog{Status: "none"}, nil
+	}
+	models, err := r.projectCatalogModels(ctx, c.ID, entries)
+	if err != nil {
+		return AccountCatalog{}, err
+	}
+	return AccountCatalog{
+		Status:       "ready",
+		Source:       source,
+		DiscoveredAt: discoveredAt,
+		Models:       models,
+	}, nil
+}
+
+func (r *Registry) beginDiscovery(ctx context.Context, id, startOwner string) (string, int64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+	c, _, err := r.connection(ctx, tx, id)
+	if err != nil {
+		return "", 0, err
+	}
+	if c.Disabled {
+		return "", 0, ErrNotConfigured
+	}
+	var generation, existingOwner string
+	var nextSeq int64
+	err = tx.QueryRowContext(ctx,
+		"SELECT generation,next_seq,owner FROM model_catalog_snapshots WHERE connection=?",
+		id,
+	).Scan(&generation, &nextSeq, &existingOwner)
+	if err == nil && subtle.ConstantTimeCompare([]byte(existingOwner), []byte(startOwner)) == 1 {
+		nextSeq++
+		if _, err = tx.ExecContext(ctx,
+			"UPDATE model_catalog_snapshots SET next_seq=? WHERE connection=? AND generation=?",
+			nextSeq, id, generation,
+		); err != nil {
+			return "", 0, err
+		}
+	} else if errors.Is(err, sql.ErrNoRows) || err == nil {
+		generation = uuid.NewString()
+		nextSeq = 1
+		if _, err = tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO model_catalog_snapshots(connection,generation,next_seq,committed_seq,source,discovered_at,models_json,owner)
+			VALUES(?,?,1,0,'','','',?)`,
+			id, generation, startOwner,
+		); err != nil {
+			return "", 0, err
+		}
+	} else {
+		return "", 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", 0, err
+	}
+	return generation, nextSeq, nil
+}
+
+func (r *Registry) commitDiscovery(ctx context.Context, id, startOwner, generation string, requestSeq int64, entries []catalogEntry) ([]AccountModel, error) {
+	if entries == nil {
+		entries = []catalogEntry{}
+	}
+	modelsJSON, err := json.Marshal(entries)
+	if err != nil {
+		return nil, err
+	}
+	discoveredAt := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	c, env, err := r.connection(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if c.Disabled {
+		return nil, ErrNotConfigured
+	}
+	currentOwner, err := r.catalogOwner(ctx, tx, c, env)
+	if err != nil {
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare([]byte(currentOwner), []byte(startOwner)) != 1 {
+		return nil, ErrReauth
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE model_catalog_snapshots
+		SET committed_seq=?, source='provider', discovered_at=?, models_json=?
+		WHERE connection=? AND generation=? AND owner=? AND committed_seq<?`,
+		requestSeq, discoveredAt, string(modelsJSON), id, generation, startOwner, requestSeq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 1 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return r.projectCatalogModels(ctx, id, entries)
+	}
+	var rowGen, rowModelsJSON, rowOwner string
+	var rowCommitted int64
+	err = tx.QueryRowContext(ctx,
+		"SELECT generation,committed_seq,models_json,owner FROM model_catalog_snapshots WHERE connection=?",
+		id,
+	).Scan(&rowGen, &rowCommitted, &rowModelsJSON, &rowOwner)
+	if err == nil && rowGen == generation && subtle.ConstantTimeCompare([]byte(rowOwner), []byte(startOwner)) == 1 && rowCommitted >= requestSeq {
+		var newer []catalogEntry
+		if json.Unmarshal([]byte(rowModelsJSON), &newer) != nil {
+			return nil, ErrReauth
+		}
+		_ = tx.Rollback()
+		return r.projectCatalogModels(ctx, id, newer)
+	}
+	return nil, ErrReauth
+}
+
+func normalizeModelIDs(ids []string) []catalogEntry {
+	seen := make(map[string]bool, len(ids))
+	out := make([]catalogEntry, 0, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, catalogEntry{ID: id})
+		}
+	}
+	slices.SortFunc(out, func(a, b catalogEntry) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// Discover queries the connection's models endpoint, atomically persists the normalized
+// catalog snapshot for offline reads, and associates local inference observations by model ID.
 // A provider may advertise models this account cannot invoke.
 func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, error) {
+	c, env, e := r.connection(ctx, r.db, id)
+	if e != nil {
+		return nil, e
+	}
+	if c.Disabled {
+		return nil, ErrNotConfigured
+	}
+	if !r.supportsDiscovery(c) {
+		return nil, ErrDiscoveryUnsupported
+	}
+	startOwner, e := r.catalogOwner(ctx, r.db, c, env)
+	if e != nil {
+		return nil, e
+	}
+	generation, requestSeq, e := r.beginDiscovery(ctx, c.ID, startOwner)
+	if e != nil {
+		return nil, e
+	}
 	b, e := r.resolve(ctx, r.scope, Ref{ConnectionID: id}, false)
 	if e != nil {
 		return nil, e
 	}
 	route := "/models"
 	decode := defaultModelIDs
-	c, _, e := r.connection(ctx, r.db, id)
-	if e != nil {
-		return nil, e
-	}
 	if c.Method == "oauth" {
 		w := r.oauth[c.Provider.ID].inferenceRoutes()
 		route = w.Models
 		if w.DecodeModels != nil {
 			decode = w.DecodeModels
 		}
-	} else if b.Provider.Protocol != Chat && b.Provider.Protocol != Responses {
-		return nil, errors.New("models endpoint not supported for this protocol")
 	}
 	q, e := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(b.Provider.Endpoint, "/")+route, nil)
 	if e != nil {
@@ -103,34 +422,18 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 	if e != nil || len(data) > limit {
 		return nil, errors.New("invalid model discovery response")
 	}
+	var entries []catalogEntry
 	if c.Method == chatGPTMethod {
-		known, err := r.Models(ctx, id)
+		entries, e = chatGPTCatalogEntries(data)
+		if e != nil {
+			return nil, e
+		}
+	} else {
+		ids, err := decode(data)
 		if err != nil {
-			return nil, err
+			return nil, errors.New("invalid model discovery response")
 		}
-		return chatGPTModels(data, known)
+		entries = normalizeModelIDs(ids)
 	}
-	ids, e := decode(data)
-	if e != nil {
-		return nil, errors.New("invalid model discovery response")
-	}
-	known, e := r.Models(ctx, id)
-	if e != nil {
-		return nil, e
-	}
-	entries := map[string]AccountModel{}
-	for _, v := range known {
-		entries[v.ID] = v
-	}
-	for _, id := range ids {
-		if id != "" && entries[id].ID == "" {
-			entries[id] = AccountModel{ID: id, Availability: "unknown", Source: "provider"}
-		}
-	}
-	out := make([]AccountModel, 0, len(entries))
-	for _, v := range entries {
-		out = append(out, v)
-	}
-	slices.SortFunc(out, func(a, b AccountModel) int { return strings.Compare(a.ID, b.ID) })
-	return out, nil
+	return r.commitDiscovery(ctx, c.ID, startOwner, generation, requestSeq, entries)
 }

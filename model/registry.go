@@ -140,6 +140,12 @@ func Open(o Options) (*Registry, error) {
  CREATE TABLE IF NOT EXISTS model_observations (
    connection TEXT, model TEXT, observed TEXT, status TEXT, PRIMARY KEY(connection,model)
  );
+ CREATE TABLE IF NOT EXISTS model_catalog_snapshots (
+   connection TEXT PRIMARY KEY, generation TEXT NOT NULL,
+   next_seq INTEGER NOT NULL, committed_seq INTEGER NOT NULL,
+   source TEXT NOT NULL, discovered_at TEXT NOT NULL,
+   models_json TEXT NOT NULL, owner TEXT NOT NULL
+ );
  CREATE TABLE IF NOT EXISTS model_chatgpt_hosts (
    app TEXT PRIMARY KEY, host TEXT NOT NULL
  );`)
@@ -273,15 +279,26 @@ func (r *Registry) List(ctx context.Context) ([]Connection, error) {
 	return out, rows.Err()
 }
 func (r *Registry) SetEnabled(ctx context.Context, id string, enabled bool) error {
-	res, e := r.db.ExecContext(ctx, "UPDATE model_connections SET disabled=? WHERE app=? AND user=? AND id=?", !enabled, r.scope.App, r.scope.User, id)
+	tx, e := r.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	res, e := tx.ExecContext(ctx, "UPDATE model_connections SET disabled=? WHERE app=? AND user=? AND id=?", !enabled, r.scope.App, r.scope.User, id)
 	if e != nil {
 		return e
 	}
 	n, e := res.RowsAffected()
+	if e != nil {
+		return e
+	}
 	if n == 0 {
 		return ErrNotConfigured
 	}
-	return e
+	if _, e = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", id); e != nil {
+		return e
+	}
+	return tx.Commit()
 }
 
 type connectionReader interface {
@@ -306,6 +323,9 @@ func (r *Registry) Remove(ctx context.Context, id string) error {
 		if e = r.store.Delete(r.secretID(id)); e != nil {
 			return ErrCredentialUnavailable
 		}
+	}
+	if _, e = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", id); e != nil {
+		return e
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM model_observations WHERE connection=?", id); e != nil {
 		return e

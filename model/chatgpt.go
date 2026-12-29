@@ -255,7 +255,13 @@ func (l *Login) completeChatGPT(ctx context.Context, label string, callback logi
 	if err := saved.apply(token, now); err != nil {
 		return c, err
 	}
-	return c, r.writeChatGPT(c.ID, saved)
+	if err := r.writeChatGPT(c.ID, saved); err != nil {
+		return c, err
+	}
+	if _, err := tx.ExecContext(context.WithoutCancel(ctx), "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID); err != nil {
+		return c, err
+	}
+	return c, tx.Commit()
 }
 
 func (r *Registry) registerChatGPT(ctx context.Context, label, clientID string) (Connection, string, error) {
@@ -477,7 +483,7 @@ func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, err
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if saved.VerifyAt.IsZero() {
-		if err := r.refreshChatGPT(refreshCtx, c.ID, &saved); err != nil {
+		if err := r.refreshChatGPT(refreshCtx, tx, c.ID, &saved); err != nil {
 			return "", err
 		}
 	}
@@ -488,7 +494,7 @@ func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, err
 			return "", ErrCredentialUnavailable
 		}
 		if sub != saved.Subject {
-			return "", r.clearChatGPT(c.ID, saved, false, ErrReauth)
+			return "", r.clearChatGPT(tx, c.ID, saved, false, ErrReauth)
 		}
 		saved.VerifyAt = time.Time{}
 		if err := r.replaceChatGPT(c.ID, saved, saved); err != nil {
@@ -507,20 +513,20 @@ func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, err
 	return saved.AccessToken, nil
 }
 
-func (r *Registry) refreshChatGPT(ctx context.Context, id string, saved *chatGPTSession) error {
+func (r *Registry) refreshChatGPT(ctx context.Context, tx *sql.Tx, id string, saved *chatGPTSession) error {
 	token, err := r.chatGPT.exchange(ctx, saved.ClientID, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {saved.RefreshToken},
 	})
 	if errors.Is(err, ErrReauth) {
-		return r.clearChatGPT(id, *saved, false, err)
+		return r.clearChatGPT(tx, id, *saved, false, err)
 	}
 	if err != nil {
 		return err
 	}
 	now := time.Now()
 	if err := saved.apply(token, now); err != nil {
-		return r.clearChatGPT(id, *saved, false, err)
+		return r.clearChatGPT(tx, id, *saved, false, err)
 	}
 	if token.IDToken != "" {
 		saved.VerifyAt = now
@@ -528,10 +534,16 @@ func (r *Registry) refreshChatGPT(ctx context.Context, id string, saved *chatGPT
 	return r.replaceChatGPT(id, *saved, *saved)
 }
 
-func (r *Registry) clearChatGPT(id string, saved chatGPTSession, signedOut bool, result error) error {
-	return errors.Join(r.replaceChatGPT(id, saved, chatGPTSession{
+func (r *Registry) clearChatGPT(tx *sql.Tx, id string, saved chatGPTSession, signedOut bool, result error) error {
+	err := r.replaceChatGPT(id, saved, chatGPTSession{
 		ClientID: saved.ClientID, Subject: saved.Subject, Revision: uuid.New().String(), SignedOut: signedOut,
-	}), result)
+	})
+	if err == nil && tx != nil {
+		if _, delErr := tx.ExecContext(context.Background(), "DELETE FROM model_catalog_snapshots WHERE connection=?", id); delErr == nil {
+			_ = tx.Commit()
+		}
+	}
+	return errors.Join(err, result)
 }
 
 // SignOutChatGPT stops use of this registration, attempts remote revocation,
@@ -565,7 +577,7 @@ func (r *Registry) SignOutChatGPT(ctx context.Context, id string) error {
 	} else if saved.AccessToken != "" {
 		remote = ErrRevocationUnconfirmed
 	}
-	return r.clearChatGPT(id, saved, true, remote)
+	return r.clearChatGPT(tx, id, saved, true, remote)
 }
 
 func revokeChatGPT(ctx context.Context, saved chatGPTSession) bool {
