@@ -911,3 +911,221 @@ func TestAccountCatalogConcurrencyOrderingAndLifecycleGuards(t *testing.T) {
 		}
 	})
 }
+
+type abaStore struct {
+	model.MemoryStore
+	onGet func(key, value string, n int)
+	calls atomic.Int32
+}
+
+func (s *abaStore) Get(key string) (string, error) {
+	v, err := s.MemoryStore.Get(key)
+	if err == nil && s.onGet != nil {
+		s.onGet(key, v, int(s.calls.Add(1)))
+	}
+	return v, err
+}
+
+func TestAccountCatalogABACredentialIsolation(t *testing.T) {
+	t.Run("api_key store A-B-A cannot bind B models to A", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			initial  string
+			get1Next string
+			get2Next string
+			wantAuth string
+		}{
+			{
+				name:     "A then mutate B then restore A",
+				initial:  "fixture-A",
+				get1Next: "fixture-B",
+				get2Next: "fixture-A",
+				wantAuth: "Bearer fixture-A",
+			},
+			{
+				name:     "wire sends B then store restores A before commit",
+				initial:  "fixture-B",
+				get1Next: "fixture-A",
+				get2Next: "fixture-A",
+				wantAuth: "Bearer fixture-B",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var seenAuth atomic.Value
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					auth := r.Header.Get("Authorization")
+					seenAuth.Store(auth)
+					w.Header().Set("Content-Type", "application/json")
+					if auth == "Bearer fixture-B" {
+						fmt.Fprint(w, `{"data":[{"id":"b-exclusive-model"}]}`)
+						return
+					}
+					fmt.Fprint(w, `{"data":[{"id":"a-model"}]}`)
+				}))
+				t.Cleanup(srv.Close)
+
+				store := &abaStore{}
+				reg, err := model.Open(model.Options{
+					Scope:             model.Scope{App: "aba-api", User: "alice"},
+					Database:          filepath.Join(t.TempDir(), "registry.db"),
+					Store:             store,
+					AllowLoopbackHTTP: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = reg.Close() })
+
+				ctx := t.Context()
+				conn, err := reg.AddKey(ctx, model.Provider{ID: "p", Endpoint: srv.URL + "/v1", Protocol: model.Chat}, "API", tc.initial)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.onGet = func(key, value string, n int) {
+					switch n {
+					case 1:
+						_ = store.MemoryStore.Set(key, tc.get1Next)
+					case 2:
+						_ = store.MemoryStore.Set(key, tc.get2Next)
+					}
+				}
+
+				_, err = reg.Discover(ctx, conn.ID)
+				if !errors.Is(err, model.ErrReauth) {
+					t.Fatalf("Discover = %v, want ErrReauth", err)
+				}
+				if got := seenAuth.Load(); got != tc.wantAuth {
+					t.Fatalf("wire Authorization = %v, want %q", got, tc.wantAuth)
+				}
+				// Ensure current Store secret is fixture-A and AccountCatalog NEVER exposes b-exclusive-model.
+				store.onGet = nil
+				cat, err := reg.AccountCatalog(ctx, conn.ID)
+				if err != nil || cat.Status != "none" || cat.Models != nil {
+					t.Fatalf("AccountCatalog under A = (%+v, %v), want none without B models", cat, err)
+				}
+			})
+		}
+	})
+
+	t.Run("environment wire B then restore A before commit fails closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get("Authorization") == "Bearer fixture-B" {
+				// Switch env back to A right before Discover commits.
+				t.Setenv("TEST_ABA_ENV", "fixture-A")
+				fmt.Fprint(w, `{"data":[{"id":"b-exclusive-model"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"data":[{"id":"a-model"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		reg, err := model.Open(model.Options{
+			Scope:             model.Scope{App: "aba-env", User: "alice"},
+			Database:          filepath.Join(t.TempDir(), "registry.db"),
+			Store:             &model.MemoryStore{},
+			AllowLoopbackHTTP: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+
+		ctx := t.Context()
+		t.Setenv("TEST_ABA_ENV", "fixture-B")
+		conn, err := reg.AddEnv(ctx, model.Provider{ID: "p", Endpoint: srv.URL + "/v1", Protocol: model.Chat}, "Env", "TEST_ABA_ENV")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.Discover(ctx, conn.ID); !errors.Is(err, model.ErrReauth) {
+			t.Fatalf("Discover = %v, want ErrReauth", err)
+		}
+		if cat, err := reg.AccountCatalog(ctx, conn.ID); err != nil || cat.Status != "none" || cat.Models != nil {
+			t.Fatalf("AccountCatalog under A = (%+v, %v), want none", cat, err)
+		}
+	})
+
+	t.Run("chatgpt store A-B-A between resolve and wire request fails closed", func(t *testing.T) {
+		const planScope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+		f := newChatGPTFixture(t)
+		f.onAuthCode = func(w http.ResponseWriter, q *http.Request, start url.Values) bool {
+			w.Header().Set("Content-Type", "application/json")
+			f.activeAccess.Store("tok-A", true)
+			f.activeAccess.Store("tok-B", true)
+			_ = json.MarshalWrite(w, map[string]any{
+				"id_token":      f.mintID(q.Form.Get("client_id"), "sub-A", start.Get("nonce")),
+				"scope":         planScope,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"access_token":  "tok-A",
+				"refresh_token": "ref-A",
+			})
+			return true
+		}
+		var seenAuth atomic.Value
+		f.onModels = func(w http.ResponseWriter, q *http.Request) bool {
+			auth := q.Header.Get("Authorization")
+			seenAuth.Store(auth)
+			if auth == "Bearer tok-B" {
+				fmt.Fprint(w, `{"models":[{"slug":"sub-b-exclusive","display_name":"B Only","visibility":"list"}]}`)
+				return true
+			}
+			fmt.Fprint(w, `{"models":[{"slug":"sub-a-model","display_name":"A Model","visibility":"list"}]}`)
+			return true
+		}
+
+		store := &abaStore{}
+		reg, err := model.Open(model.Options{
+			Scope:    model.Scope{App: "aba-cgpt", User: "alice"},
+			Database: filepath.Join(t.TempDir(), "registry.db"),
+			Store:    store,
+			ChatGPT:  &model.ChatGPTOptions{AppName: "ABA ChatGPT Fixture"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reg.Close() })
+
+		ctx := t.Context()
+		conn, _, err := f.completeLogin(ctx, reg, model.ChatGPTLoginOptions{}, "ChatGPT", "oaiapp_aba", "code-A")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Build synthetic session B (different subject & revision & token) to swap in between resolve and RoundTrip.
+		var sessionA, sessionB string
+		store.calls.Store(0)
+		store.onGet = func(key, value string, n int) {
+			if sessionA == "" {
+				sessionA = value
+				var m map[string]any
+				if json.Unmarshal([]byte(value), &m) == nil {
+					m["Subject"] = "sub-B"
+					m["Revision"] = "rev-B"
+					m["AccessToken"] = "tok-B"
+					if b, err := json.Marshal(m); err == nil {
+						sessionB = string(b)
+					}
+				}
+			}
+			switch n {
+			case 1: // resolve read A -> swap store to B for RoundTrip
+				_ = store.MemoryStore.Set(key, sessionB)
+			case 2: // RoundTrip read B -> restore A before commitDiscovery
+				_ = store.MemoryStore.Set(key, sessionA)
+			}
+		}
+
+		_, err = reg.Discover(ctx, conn.ID)
+		if !errors.Is(err, model.ErrReauth) {
+			t.Fatalf("ChatGPT A-B-A Discover = %v, want ErrReauth", err)
+		}
+		if got := seenAuth.Load(); got != "Bearer tok-B" {
+			t.Fatalf("ChatGPT wire Authorization = %v, want Bearer tok-B", got)
+		}
+		store.onGet = nil
+		if cat, err := reg.AccountCatalog(ctx, conn.ID); err != nil || cat.Status != "none" || cat.Models != nil {
+			t.Fatalf("ChatGPT AccountCatalog under A = (%+v, %v), want none", cat, err)
+		}
+	})
+}

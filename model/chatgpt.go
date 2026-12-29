@@ -452,31 +452,42 @@ func (r *Registry) readEnabledChatGPT(ctx context.Context, db connectionReader, 
 }
 
 func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, error) {
+	token, _, err := r.chatGPTAccessWithOwner(ctx, c)
+	return token, err
+}
+
+func (r *Registry) chatGPTAccessWithOwner(ctx context.Context, c Connection) (string, string, error) {
 	if r.chatGPT == nil || c.Provider != r.chatGPT.provider.provider {
-		return "", ErrReauth
+		return "", "", ErrReauth
 	}
 	// Keychain may wait for the user to unlock it. Read outside the SQLite
 	// writer transaction, and take the lock only if this grant needs work.
 	saved, err := r.readEnabledChatGPT(ctx, r.db, c)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if token, err := saved.accessWithoutRefresh(); token != "" || err != nil {
-		return token, err
+		if err != nil {
+			return "", "", err
+		}
+		return token, r.chatGPTOwner(c, saved), nil
 	}
 	tx, err := r.lockChatGPT(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer tx.Rollback()
 	// The unlocked snapshot may have been rotated or signed out. Never
 	// exchange or write it back. Reload the grant under the writer lock.
 	saved, err = r.readEnabledChatGPT(ctx, tx, c)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if token, err := saved.accessWithoutRefresh(); token != "" || err != nil {
-		return token, err
+		if err != nil {
+			return "", "", err
+		}
+		return token, r.chatGPTOwner(c, saved), nil
 	}
 	// Finish any exchange and verification within a bounded lifecycle even
 	// when the inference caller leaves. Persist a rotated grant before unlock.
@@ -484,33 +495,33 @@ func (r *Registry) chatGPTAccess(ctx context.Context, c Connection) (string, err
 	defer cancel()
 	if saved.VerifyAt.IsZero() {
 		if err := r.refreshChatGPT(refreshCtx, tx, c.ID, &saved); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if !saved.VerifyAt.IsZero() {
 		sub, err := r.chatGPT.identity(refreshCtx, saved.IDToken, saved.ClientID, "", saved.VerifyAt)
 		if err != nil {
 			// Keep the rotated grant protected while identity verification is unavailable.
-			return "", ErrCredentialUnavailable
+			return "", "", ErrCredentialUnavailable
 		}
 		if sub != saved.Subject {
-			return "", r.clearChatGPT(tx, c.ID, saved, false, ErrReauth)
+			return "", "", r.clearChatGPT(tx, c.ID, saved, false, ErrReauth)
 		}
 		saved.VerifyAt = time.Time{}
 		if err := r.replaceChatGPT(c.ID, saved, saved); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !hasScope(saved.Scope, chatGPTScope) {
-		return "", ErrPlanNotAuthorized
+		return "", "", ErrPlanNotAuthorized
 	}
 	if !time.Now().Before(saved.Expires) {
-		return "", ErrCredentialUnavailable
+		return "", "", ErrCredentialUnavailable
 	}
-	return saved.AccessToken, nil
+	return saved.AccessToken, r.chatGPTOwner(c, saved), nil
 }
 
 func (r *Registry) refreshChatGPT(ctx context.Context, tx *sql.Tx, id string, saved *chatGPTSession) error {

@@ -377,45 +377,55 @@ func (r *Registry) ResolveBackground(ctx context.Context, scope Scope, ref Ref) 
 	return r.resolve(ctx, scope, ref, true)
 }
 func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background bool) (Binding, error) {
+	b, _, err := r.resolveWithOwner(ctx, scope, ref, background)
+	return b, err
+}
+func (r *Registry) resolveWithOwner(ctx context.Context, scope Scope, ref Ref, background bool) (Binding, string, error) {
 	var b Binding
 	if scope != r.scope || ref.ConnectionID == "" {
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
 	c, env, e := r.connection(ctx, r.db, ref.ConnectionID)
 	if e != nil {
-		return b, e
+		return b, "", e
 	}
 	if background && (c.Method == chatGPTMethod || c.Method == "oauth" && !c.AllowBackground) {
-		return b, agent.ErrPermissionDenied
+		return b, "", agent.ErrPermissionDenied
 	}
 	if c.Disabled {
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
-	var key string
+	var key, owner string
 	switch c.Method {
 	case "environment":
 		key = os.Getenv(env)
+		if key != "" {
+			owner = r.hashCatalogIdentity(key, "environment", c, env)
+		}
 	case "api_key":
 		key, e = r.store.Get(r.secretID(c.ID))
+		if e == nil && key != "" {
+			owner = r.hashCatalogIdentity(key, "api_key", c)
+		}
 	case "oauth":
-		key, e = r.accessToken(ctx, c)
+		key, owner, e = r.accessTokenWithOwner(ctx, c)
 	case chatGPTMethod:
-		key, e = r.chatGPTAccess(ctx, c)
+		key, owner, e = r.chatGPTAccessWithOwner(ctx, c)
 	default:
-		return b, ErrNotConfigured
+		return b, "", ErrNotConfigured
 	}
 	if e != nil {
 		if errors.Is(e, ErrReauth) || errors.Is(e, ErrPlanNotAuthorized) || ctx.Err() != nil {
-			return b, e
+			return b, "", e
 		}
-		return b, ErrCredentialUnavailable
+		return b, "", ErrCredentialUnavailable
 	}
 	if key == "" {
-		return b, ErrCredentialUnavailable
+		return b, "", ErrCredentialUnavailable
 	}
 	u, parseErr := url.Parse(c.Provider.Endpoint)
 	if parseErr != nil || !validEndpoint(c.Provider.Endpoint, r.local) {
-		return b, errors.New("invalid stored provider endpoint")
+		return b, "", errors.New("invalid stored provider endpoint")
 	}
 	nativeKey := key
 	if c.Method == "oauth" || c.Method == chatGPTMethod {
@@ -476,18 +486,23 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 		case Gemini:
 			q.Header.Set("X-Goog-Api-Key", key)
 		}
+		if c.Method == "api_key" || c.Method == "environment" {
+			recordDiscoveryOwner(q.Context(), owner)
+		}
 		if c.Method == "oauth" {
-			fresh, e := r.accessToken(q.Context(), c)
+			fresh, freshOwner, e := r.accessTokenWithOwner(q.Context(), c)
 			if e != nil {
 				return nil, e
 			}
+			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
 		if c.Method == chatGPTMethod {
-			fresh, e := r.chatGPTAccess(q.Context(), c)
+			fresh, freshOwner, e := r.chatGPTAccessWithOwner(q.Context(), c)
 			if e != nil {
 				return nil, e
 			}
+			recordDiscoveryOwner(q.Context(), freshOwner)
 			q.Header.Set("Authorization", "Bearer "+fresh)
 		}
 		res, e := http.DefaultTransport.RoundTrip(q)
@@ -537,7 +552,7 @@ func (r *Registry) resolve(ctx context.Context, scope Scope, ref Ref, background
 			}
 		}
 		return res, nil
-	})}, nil
+	})}, owner, nil
 }
 
 // SetDefault selects the connection for later runs of this principal.

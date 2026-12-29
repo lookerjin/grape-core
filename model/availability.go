@@ -96,37 +96,45 @@ func (r *Registry) supportsDiscovery(c Connection) bool {
 	return c.Method == "oauth" || c.Method == chatGPTMethod || c.Provider.Protocol == Chat || c.Provider.Protocol == Responses
 }
 
-func (r *Registry) catalogOwner(ctx context.Context, db connectionReader, c Connection, env string) (string, error) {
-	hashIdentity := func(secret string, parts ...string) string {
-		data, _ := json.Marshal(parts)
-		if secret != "" {
-			mac := hmac.New(sha256.New, []byte(secret))
-			_, _ = mac.Write(data)
-			return hex.EncodeToString(mac.Sum(nil))
-		}
-		sum := sha256.Sum256(data)
-		return hex.EncodeToString(sum[:])
+func (r *Registry) hashCatalogIdentity(secret, method string, c Connection, extra ...string) string {
+	parts := make([]string, 0, 7+len(extra))
+	parts = append(parts, method, r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol))
+	parts = append(parts, extra...)
+	data, _ := json.Marshal(parts)
+	if secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write(data)
+		return hex.EncodeToString(mac.Sum(nil))
 	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *Registry) chatGPTOwner(c Connection, saved chatGPTSession) string {
+	return r.hashCatalogIdentity("", chatGPTMethod, c, saved.ClientID, saved.Subject, saved.Revision)
+}
+
+func (r *Registry) catalogOwner(ctx context.Context, db connectionReader, c Connection, env string) (string, error) {
 	switch c.Method {
 	case "environment":
 		secret := os.Getenv(env)
 		if secret == "" {
 			return "", ErrCredentialUnavailable
 		}
-		return hashIdentity(secret, "environment", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), env), nil
+		return r.hashCatalogIdentity(secret, "environment", c, env), nil
 	case "api_key":
 		secret, err := r.store.Get(r.secretID(c.ID))
 		if err != nil || secret == "" {
 			return "", ErrCredentialUnavailable
 		}
-		return hashIdentity(secret, "api_key", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol)), nil
+		return r.hashCatalogIdentity(secret, "api_key", c), nil
 	case "oauth":
 		p, ok := r.oauth[c.Provider.ID]
 		if !ok || p.provider != c.Provider {
 			return "", ErrReauth
 		}
-		var registration, subject string
-		if err := db.QueryRowContext(ctx, "SELECT registration,subject FROM model_connections WHERE id=? AND app=? AND user=?", c.ID, r.scope.App, r.scope.User).Scan(&registration, &subject); err != nil {
+		var subject string
+		if err := db.QueryRowContext(ctx, "SELECT subject FROM model_connections WHERE id=? AND app=? AND user=?", c.ID, r.scope.App, r.scope.User).Scan(&subject); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", ErrNotConfigured
 			}
@@ -137,13 +145,13 @@ func (r *Registry) catalogOwner(ctx context.Context, db connectionReader, c Conn
 			return "", ErrCredentialUnavailable
 		}
 		var cred credential
-		if json.Unmarshal([]byte(raw), &cred) != nil || cred.Registration != p.registration() || cred.Registration != registration || cred.Reauth || cred.Token == nil {
+		if json.Unmarshal([]byte(raw), &cred) != nil || cred.Registration != p.registration() || cred.Reauth || cred.Token == nil {
 			return "", ErrReauth
 		}
 		if !cred.Token.Valid() && cred.Token.RefreshToken == "" {
 			return "", ErrReauth
 		}
-		return hashIdentity("", "oauth", r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), registration, subject), nil
+		return r.hashCatalogIdentity("", "oauth", c, cred.Registration, subject), nil
 	case chatGPTMethod:
 		if r.chatGPT == nil || c.Provider != r.chatGPT.provider.provider {
 			return "", ErrReauth
@@ -163,9 +171,21 @@ func (r *Registry) catalogOwner(ctx context.Context, db connectionReader, c Conn
 		default:
 			return "", ErrReauth
 		}
-		return hashIdentity("", chatGPTMethod, r.scope.App, r.scope.User, c.ID, c.Provider.ID, c.Provider.Endpoint, string(c.Provider.Protocol), saved.ClientID, saved.Subject, saved.Revision), nil
+		return r.chatGPTOwner(c, saved), nil
 	default:
 		return "", ErrNotConfigured
+	}
+}
+
+type discoveryOwnerKey struct{}
+
+func withDiscoveryOwner(ctx context.Context, dst *string) context.Context {
+	return context.WithValue(ctx, discoveryOwnerKey{}, dst)
+}
+
+func recordDiscoveryOwner(ctx context.Context, owner string) {
+	if dst, ok := ctx.Value(discoveryOwnerKey{}).(*string); ok && dst != nil {
+		*dst = owner
 	}
 }
 
@@ -369,7 +389,7 @@ func normalizeModelIDs(ids []string) []catalogEntry {
 // catalog snapshot for offline reads, and associates local inference observations by model ID.
 // A provider may advertise models this account cannot invoke.
 func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, error) {
-	c, env, e := r.connection(ctx, r.db, id)
+	c, _, e := r.connection(ctx, r.db, id)
 	if e != nil {
 		return nil, e
 	}
@@ -379,15 +399,11 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 	if !r.supportsDiscovery(c) {
 		return nil, ErrDiscoveryUnsupported
 	}
-	startOwner, e := r.catalogOwner(ctx, r.db, c, env)
+	b, startOwner, e := r.resolveWithOwner(ctx, r.scope, Ref{ConnectionID: id}, false)
 	if e != nil {
 		return nil, e
 	}
 	generation, requestSeq, e := r.beginDiscovery(ctx, c.ID, startOwner)
-	if e != nil {
-		return nil, e
-	}
-	b, e := r.resolve(ctx, r.scope, Ref{ConnectionID: id}, false)
 	if e != nil {
 		return nil, e
 	}
@@ -400,7 +416,8 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 			decode = w.DecodeModels
 		}
 	}
-	q, e := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(b.Provider.Endpoint, "/")+route, nil)
+	var wireOwner string
+	q, e := http.NewRequestWithContext(withDiscoveryOwner(ctx, &wireOwner), "GET", strings.TrimRight(b.Provider.Endpoint, "/")+route, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -416,6 +433,9 @@ func (r *Registry) Discover(ctx context.Context, id string) ([]AccountModel, err
 			return nil, fmt.Errorf("models endpoint: HTTP %d (%s)", res.StatusCode, class)
 		}
 		return nil, fmt.Errorf("models endpoint: HTTP %d", res.StatusCode)
+	}
+	if wireOwner == "" || subtle.ConstantTimeCompare([]byte(wireOwner), []byte(startOwner)) != 1 {
+		return nil, ErrReauth
 	}
 	const limit = 8 << 20
 	data, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
