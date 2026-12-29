@@ -75,6 +75,7 @@ func (p *hookPlugin) afterModel(ctx context.Context, args *model.AfterModelArgs)
 		if args != nil {
 			resp = args.Response
 		}
+		p.rt.recordModelCallUsage(ctx, resp)
 		if err := p.rt.noteToolRound(ctx, resp); err != nil {
 			return nil, err
 		}

@@ -76,6 +76,12 @@ func TestErrorUnwrap(t *testing.T) {
 	if !AsKind(Invalid("model", errors.New("missing")), ErrInvalidConfig) {
 		t.Fatal("invalid config kind")
 	}
+	if !AsKind(Wrap(ErrUsageStorage, "usage", errors.New("disk full")), ErrUsageStorage) {
+		t.Fatal("usage storage kind")
+	}
+	if !AsKind(Wrap(ErrUsageCursorExpired, "usage", errors.New("pruned")), ErrUsageCursorExpired) {
+		t.Fatal("usage cursor expired kind")
+	}
 }
 
 func TestToolOutcomeJSONRoundTrip(t *testing.T) {
