@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/internal/redact"
+	"github.com/mattn/go-sqlite3"
 	trpcagent "trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -116,18 +118,15 @@ func (rt *Runtime) recordModelCallUsage(ctx context.Context, resp *model.Respons
 		rec.Origin = agent.UsageOriginForeground
 	}
 
-	if err := rt.recordUsage(ctx, rec); err != nil {
-		rt.noteUsageWriteErr(err)
-		if st != nil {
-			st.add(agent.Event{
-				Kind: agent.EventError,
-				Time: time.Now().UTC(),
-				Payload: agent.MustPayload(agent.ErrorPayload{
-					Type:    "usage_storage",
-					Message: clean(err.Error()),
-				}),
-			})
-		}
+	if err := rt.recordUsage(ctx, rec); err != nil && st != nil {
+		st.add(agent.Event{
+			Kind: agent.EventError,
+			Time: time.Now().UTC(),
+			Payload: agent.MustPayload(agent.ErrorPayload{
+				Type:    "usage_storage",
+				Message: clean(err.Error()),
+			}),
+		})
 	}
 }
 
@@ -135,12 +134,20 @@ func (rt *Runtime) recordModelCallUsage(ctx context.Context, resp *model.Respons
 // model-call usage records across foreground, background, nested, side-question,
 // and future internal model call paths. Duplicate writes for the same
 // (app_name, call_id) are ignored atomically via UNIQUE(app_name, call_id).
+//
+// Bounded in-memory write-health state transitions happen exclusively at this
+// boundary. Writes are serialized through a 1-slot semaphore so actual SQLite
+// execution order matches in-memory state transitions; unmeasured records and
+// duplicate no-ops (RowsAffected() == 0) never mark storage healthy.
 func (rt *Runtime) recordUsage(ctx context.Context, rec agent.UsageRecord) error {
-	if rt == nil || rt.nativeDB == nil {
-		return agent.Wrap(agent.ErrUsageStorage, "record usage", errors.New("usage database unavailable"))
+	if rt == nil {
+		return agent.UsageWriteStatus{
+			State:               agent.UsageWriteFailing,
+			LastFailureCategory: agent.UsageWriteFailureUnavailable,
+		}.Err()
 	}
-	if rec.Usage.CallID == "" {
-		return agent.Wrap(agent.ErrUsageStorage, "record usage", errors.New("missing call_id"))
+	if !hasMeasurableUsage(rec.Usage) {
+		return nil
 	}
 	if rec.RecordedAt.IsZero() {
 		rec.RecordedAt = time.Now().UTC()
@@ -166,10 +173,28 @@ func (rt *Runtime) recordUsage(ctx context.Context, rec agent.UsageRecord) error
 
 	// Detach from caller/UI cancellation once the model response has settled so
 	// closing a run subscription cannot drop already-confirmed usage.
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
 	defer cancel()
 
-	_, err := rt.nativeDB.ExecContext(writeCtx, `INSERT OR IGNORE INTO grape_usage_ledger(
+	sem := rt.usageWriteSlot()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-writeCtx.Done():
+		return rt.failUsageWrite(agent.UsageWriteFailureTimeout)
+	}
+
+	if rt.nativeDB == nil {
+		return rt.failUsageWrite(agent.UsageWriteFailureUnavailable)
+	}
+	if rec.Usage.CallID == "" {
+		return rt.failUsageWrite(agent.UsageWriteFailureInvalid)
+	}
+
+	res, err := rt.nativeDB.ExecContext(writeCtx, `INSERT OR IGNORE INTO grape_usage_ledger(
 		app_name, call_id, user_id, session_id, run_id, task_id,
 		agent_id, invocation_id, parent_invocation_id, origin, recorded_at,
 		source, response_id, model, model_status, prompt_cache_accounting,
@@ -200,28 +225,128 @@ func (rt *Runtime) recordUsage(ctx context.Context, rec agent.UsageRecord) error
 		nullIntPtr(rec.Usage.ReasoningTokens),
 	)
 	if err != nil {
-		return agent.Wrap(agent.ErrUsageStorage, "record usage", err)
+		return rt.failUsageWrite(classifyUsageWriteErr(err))
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return rt.failUsageWrite(classifyUsageWriteErr(err))
+	}
+	if rows > 0 {
+		rt.noteUsageWriteSuccess()
 	}
 	return nil
 }
 
-func (rt *Runtime) noteUsageWriteErr(err error) {
-	if rt == nil || err == nil {
-		return
+func (rt *Runtime) usageWriteSlot() chan struct{} {
+	rt.usageWriteInit.Do(func() {
+		rt.usageWriteSem = make(chan struct{}, 1)
+	})
+	return rt.usageWriteSem
+}
+
+func (rt *Runtime) failUsageWrite(cat agent.UsageWriteFailureCategory) error {
+	if cat == agent.UsageWriteFailureNone {
+		cat = agent.UsageWriteFailureStorage
 	}
+	now := time.Now().UTC()
 	rt.usageWriteMu.Lock()
-	rt.usageWriteErr = errors.Join(rt.usageWriteErr, err)
+	rt.usageWriteStatus.State = agent.UsageWriteFailing
+	if rt.usageWriteStatus.FailedWrites < math.MaxUint64 {
+		rt.usageWriteStatus.FailedWrites++
+	}
+	if rt.usageWriteStatus.ConsecutiveFailures < math.MaxUint64 {
+		rt.usageWriteStatus.ConsecutiveFailures++
+	}
+	rt.usageWriteStatus.LastFailureCategory = cat
+	rt.usageWriteStatus.LastFailureAt = now
+	status := rt.usageWriteStatus
+	rt.usageWriteMu.Unlock()
+	return status.Err()
+}
+
+func (rt *Runtime) noteUsageWriteSuccess() {
+	now := time.Now().UTC()
+	rt.usageWriteMu.Lock()
+	rt.usageWriteStatus.State = agent.UsageWriteHealthy
+	rt.usageWriteStatus.ConsecutiveFailures = 0
+	rt.usageWriteStatus.LastSuccessAt = now
 	rt.usageWriteMu.Unlock()
 }
 
-// UsageWriteErr reports any usage ledger persistence failures observed by this runtime.
-func (rt *Runtime) UsageWriteErr() error {
+// UsageWriteStatus reports bounded, concurrency-safe usage-ledger write health
+// for this Runtime instance. State is in-memory only and resets on Runtime
+// restart.
+func (rt *Runtime) UsageWriteStatus() agent.UsageWriteStatus {
 	if rt == nil {
-		return nil
+		return agent.UsageWriteStatus{State: agent.UsageWriteHealthy}
 	}
 	rt.usageWriteMu.Lock()
-	defer rt.usageWriteMu.Unlock()
-	return rt.usageWriteErr
+	status := rt.usageWriteStatus
+	rt.usageWriteMu.Unlock()
+	if status.State == "" {
+		status.State = agent.UsageWriteHealthy
+	}
+	return status
+}
+
+func hasMeasurableUsage(u agent.Usage) bool {
+	if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
+		return true
+	}
+	if u.CacheReadTokens != nil && *u.CacheReadTokens > 0 {
+		return true
+	}
+	if u.CacheWriteTokens != nil && *u.CacheWriteTokens > 0 {
+		return true
+	}
+	if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
+		return true
+	}
+	return false
+}
+
+func classifyUsageWriteErr(err error) agent.UsageWriteFailureCategory {
+	if err == nil {
+		return agent.UsageWriteFailureNone
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return agent.UsageWriteFailureTimeout
+	}
+	if errors.Is(err, sql.ErrConnDone) {
+		return agent.UsageWriteFailureUnavailable
+	}
+	var se sqlite3.Error
+	if errors.As(err, &se) {
+		return classifySQLiteErrNo(se.Code)
+	}
+	var code sqlite3.ErrNo
+	if errors.As(err, &code) {
+		return classifySQLiteErrNo(code)
+	}
+	return agent.UsageWriteFailureStorage
+}
+
+func classifySQLiteErrNo(code sqlite3.ErrNo) agent.UsageWriteFailureCategory {
+	switch code {
+	case sqlite3.ErrBusy, sqlite3.ErrLocked:
+		return agent.UsageWriteFailureBusy
+	case sqlite3.ErrReadonly, sqlite3.ErrPerm:
+		return agent.UsageWriteFailureReadOnly
+	case sqlite3.ErrFull:
+		return agent.UsageWriteFailureFull
+	case sqlite3.ErrIoErr:
+		return agent.UsageWriteFailureIO
+	case sqlite3.ErrCorrupt, sqlite3.ErrNotADB:
+		return agent.UsageWriteFailureCorrupt
+	case sqlite3.ErrConstraint:
+		return agent.UsageWriteFailureConstraint
+	case sqlite3.ErrAbort:
+		return agent.UsageWriteFailureAborted
+	case sqlite3.ErrCantOpen:
+		return agent.UsageWriteFailureUnavailable
+	default:
+		return agent.UsageWriteFailureStorage
+	}
 }
 
 // ListUsagePage returns one bounded page of persisted usage records scoped to
