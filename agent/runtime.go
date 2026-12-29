@@ -124,6 +124,16 @@ type SessionRelease struct {
 // ErrTaskNotOwned means the task has no active handle on the requested host.
 var ErrTaskNotOwned = errors.New("task is no longer active here or is owned by another process")
 
+// ErrTaskNotFound reports that no task exists in the caller's app and user scope.
+var ErrTaskNotFound = errors.New("task not found")
+
+// ErrTaskActive reports that a task is still running and cannot be retried yet.
+var ErrTaskActive = errors.New("task is still active")
+
+// ErrTaskRetryConflict reports that a retry request ID was already used for a
+// different source task or different retry parameters in the same scope.
+var ErrTaskRetryConflict = errors.New("task retry conflict")
+
 // ErrTaskInputUnavailable reports that a task's original input cannot be
 // verified or reconstructed (for example, it was not persisted before failure,
 // its session or event was deleted or rewound, an attachment is invalid, or
@@ -144,9 +154,35 @@ type Task struct {
 	Status       string    `json:"status"`
 	RunID        string    `json:"run_id,omitempty"`
 	InputEventID string    `json:"input_event_id,omitempty"`
+	RetryOf      string    `json:"retry_of,omitempty"`
+	RetryKey     string    `json:"retry_key,omitempty"`
 	Error        string    `json:"error,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// TaskRetryRequest requests one explicit, idempotent retry of a non-active
+// background task. RequestID deduplicates retry submissions within the same
+// app and user scope; reusing RequestID for a different TaskID or different
+// retry parameters returns ErrTaskRetryConflict. Submission idempotency does
+// not guarantee external side effects execute only once.
+type TaskRetryRequest struct {
+	UserID          string            `json:"user_id"`
+	TaskID          string            `json:"task_id"`
+	RequestID       string            `json:"request_id"`
+	Permission      string            `json:"permission,omitempty"`
+	RequireApproval bool              `json:"require_approval,omitempty"`
+	ModelRef        *ModelRef         `json:"model_ref,omitempty"`
+	ModelName       string            `json:"model_name,omitempty"`
+	Reasoning       *ReasoningOptions `json:"reasoning,omitempty"`
+}
+
+// TaskRetryResult reports the outcome of an explicit idempotent retry.
+// Deduplicated is true when an earlier submission with the same scope and
+// RequestID had already created Task.
+type TaskRetryResult struct {
+	Task         Task `json:"task"`
+	Deduplicated bool `json:"deduplicated"`
 }
 
 // TaskInput is the verified original request submitted for a background task.
