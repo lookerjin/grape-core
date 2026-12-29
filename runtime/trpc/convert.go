@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/internal/redact"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -17,11 +18,13 @@ import (
 // converter turns one tRPC event stream into grape-core events.
 // Sequence numbers belong to this run only.
 type converter struct {
+	state        *runState
 	schema       *jsonschema.Schema
 	outputAuthor string
 	validOutput  bool
 	runID        string
 	sessionID    string
+	activeCallID string
 	seenTool     map[string]struct{}
 	billedTool   map[string]struct{}
 	openTool     map[string]string
@@ -52,8 +55,51 @@ func (c *converter) convert(evt *event.Event) []agent.Event {
 	if evt == nil || evt.Response == nil {
 		return nil
 	}
+	var meta *modelCallMeta
+	if c.state != nil {
+		meta = c.state.takeResponse(evt.Response)
+	}
+	callID := c.resolveCallID(evt, meta)
 	out := c.split(evt)
-	return c.nonEmpty(c.attachUsage(evt, out))
+	out = c.attachUsage(evt, out, meta, callID)
+	if callID != "" {
+		for i := range out {
+			out[i].ModelCallID = callID
+		}
+	}
+	return c.nonEmpty(out)
+}
+
+func (c *converter) resolveCallID(evt *event.Event, meta *modelCallMeta) string {
+	if meta != nil {
+		return meta.callID
+	}
+	if c.state != nil {
+		return ""
+	}
+	if !isModelResponseEvent(evt) {
+		return ""
+	}
+	if c.activeCallID == "" {
+		c.activeCallID = uuid.NewString()
+	}
+	callID := c.activeCallID
+	if !evt.IsPartial {
+		c.activeCallID = ""
+	}
+	return callID
+}
+
+func isModelResponseEvent(evt *event.Event) bool {
+	if evt == nil || evt.Response == nil || evt.IsRunnerCompletion() || evt.StructuredOutput != nil {
+		return false
+	}
+	if evt.Object == model.ObjectTypeToolResponse || strings.HasPrefix(evt.Object, "preprocessing.") {
+		return false
+	}
+	return evt.Object == model.ObjectTypeChatCompletion ||
+		evt.Object == model.ObjectTypeChatCompletionChunk ||
+		evt.Object == ""
 }
 
 func (c *converter) split(evt *event.Event) []agent.Event {
@@ -112,11 +158,15 @@ func (c *converter) split(evt *event.Event) []agent.Event {
 	return out
 }
 
-func (c *converter) attachUsage(evt *event.Event, out []agent.Event) []agent.Event {
+func (c *converter) attachUsage(evt *event.Event, out []agent.Event, meta *modelCallMeta, callID string) []agent.Event {
 	if evt == nil || evt.Response == nil || evt.IsPartial {
 		return out
 	}
-	usage := publicUsage(evt.Usage)
+	fallbackID := callID
+	if fallbackID == "" && meta == nil {
+		fallbackID = uuid.NewString()
+	}
+	usage := publicUsageForResponse(evt.Response, meta, fallbackID, c.clean)
 	if usage == nil {
 		return out
 	}
@@ -131,6 +181,9 @@ func (c *converter) attachUsage(evt *event.Event, out []agent.Event) []agent.Eve
 		})))
 	}
 	out[len(out)-1].Usage = usage
+	if out[len(out)-1].ModelCallID == "" && usage.CallID != "" {
+		out[len(out)-1].ModelCallID = usage.CallID
+	}
 	c.markToolsBilled(ids)
 	return out
 }
@@ -422,7 +475,14 @@ func publicUsage(u *model.Usage) *agent.Usage {
 	if u.TotalTokens == 0 && u.PromptTokens == 0 && u.CompletionTokens == 0 && read == 0 && write == 0 && reason == 0 {
 		return nil
 	}
-	out := &agent.Usage{Source: "provider", PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, TotalTokens: u.TotalTokens}
+	out := &agent.Usage{
+		Source:                "provider",
+		ModelStatus:           agent.UsageModelUnknown,
+		PromptCacheAccounting: publicCacheAccounting(u.PromptCacheAccounting),
+		PromptTokens:          u.PromptTokens,
+		CompletionTokens:      u.CompletionTokens,
+		TotalTokens:           u.TotalTokens,
+	}
 	if read > 0 {
 		out.CacheReadTokens = &read
 	}

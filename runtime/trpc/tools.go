@@ -13,6 +13,7 @@ import (
 	"github.com/lookerjin/grape-core/coding"
 	"github.com/lookerjin/grape-core/sandbox"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
@@ -33,6 +34,7 @@ type runState struct {
 	connectionID              string
 	secrets                   []string
 	children                  map[string]*childCall
+	respMeta                  map[*model.Response][]*modelCallMeta
 	projection                agent.ContextStatus
 	hasProjection, compaction bool
 	permission                string

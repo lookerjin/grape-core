@@ -552,8 +552,10 @@ func (rt *Runtime) buildSubagent(spec SubagentSpec, ws string) (tool.Tool, error
 		tools = append(tools, nested)
 	}
 	pinned := spec.Model
-	if pinned != nil && rt.registry != nil {
-		pinned = &countingModel{inner: pinned}
+	if pinned != nil {
+		if _, ok := pinned.(*countingModel); !ok {
+			pinned = &countingModel{inner: pinned}
+		}
 	}
 	opts, err := rt.executionOptions(ws, spec.Instruction, pinned, tools, true)
 	if err != nil {
@@ -991,6 +993,7 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 	defer rt.finishSession(req.UserID, req.SessionID, runID, st, unlock)
 	defer out.close()
 	conv := newConverter(runID, req.SessionID, rt.maxField, st.secrets)
+	conv.state = st
 	conv.schema = st.outputSchema
 	conv.outputAuthor = rootAgentName
 	if req.AgentID != "" {
