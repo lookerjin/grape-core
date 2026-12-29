@@ -83,6 +83,34 @@ type SessionInfo struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
+// MaxSessionPageLimit bounds the maximum page size accepted by
+// SessionPageLister methods.
+const MaxSessionPageLimit = 1000
+
+// SessionListOptions controls bounded session metadata pagination.
+// Limit must be between 1 and MaxSessionPageLimit. Cursor is an opaque token
+// returned by a previous SessionPage.NextCursor; empty starts from the first
+// page.
+type SessionListOptions struct {
+	Limit  int    `json:"limit"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// SessionPage is one bounded page of session metadata ordered by updated_at
+// descending, then session ID descending.
+type SessionPage struct {
+	Sessions   []SessionInfo `json:"sessions"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+	HasMore    bool          `json:"has_more"`
+}
+
+// SessionPageLister is an optional read-only capability of a Runtime for
+// bounded paginated session metadata listing.
+type SessionPageLister interface {
+	ListSessionsPage(ctx context.Context, userID string, opts SessionListOptions) (SessionPage, error)
+	ListForegroundSessionsPage(ctx context.Context, userID string, opts SessionListOptions) (SessionPage, error)
+}
+
 // SessionRelease names the session to unlock and whether a tool may still
 // be running. AcceptConcurrentTools is not safe recovery: the next run can
 // overlap a tool or child that has not finished.
