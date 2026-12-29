@@ -1,7 +1,11 @@
 package trpcruntime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +17,10 @@ import (
 	"github.com/lookerjin/grape-core/agent"
 	"github.com/lookerjin/grape-core/config"
 	"github.com/lookerjin/grape-core/internal/mockmodel"
+	"github.com/lookerjin/grape-core/mcp"
 	"github.com/lookerjin/grape-core/plugin"
+	trpclog "trpc.group/trpc-go/trpc-agent-go/log"
+	mcpclient "trpc.group/trpc-go/trpc-mcp-go"
 )
 
 func TestMCPHeaderRefReachesServerAndStaysOutOfLogs(t *testing.T) {
@@ -315,28 +322,165 @@ func TestPluginStdioTrustIsUserGranted(t *testing.T) {
 	}
 }
 
+type captureLogger struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *captureLogger) write(args ...any) {
+	l.mu.Lock()
+	fmt.Fprintln(&l.buf, args...)
+	l.mu.Unlock()
+}
+
+func (l *captureLogger) writef(format string, args ...any) {
+	l.mu.Lock()
+	fmt.Fprintf(&l.buf, format+"\n", args...)
+	l.mu.Unlock()
+}
+
+func (l *captureLogger) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func (l *captureLogger) Debug(args ...any)                 { l.write(args...) }
+func (l *captureLogger) Debugf(format string, args ...any) { l.writef(format, args...) }
+func (l *captureLogger) Info(args ...any)                  { l.write(args...) }
+func (l *captureLogger) Infof(format string, args ...any)  { l.writef(format, args...) }
+func (l *captureLogger) Warn(args ...any)                  { l.write(args...) }
+func (l *captureLogger) Warnf(format string, args ...any)  { l.writef(format, args...) }
+func (l *captureLogger) Error(args ...any)                 { l.write(args...) }
+func (l *captureLogger) Errorf(format string, args ...any) { l.writef(format, args...) }
+func (l *captureLogger) Fatal(args ...any)                 { l.write(args...) }
+func (l *captureLogger) Fatalf(format string, args ...any) { l.writef(format, args...) }
+
+func assertNoSensitiveLeak(t *testing.T, surface, text string, forbidden ...string) {
+	t.Helper()
+	for _, needle := range forbidden {
+		if needle != "" && strings.Contains(text, needle) {
+			t.Fatalf("%s leaked %q: %s", surface, needle, text)
+		}
+	}
+}
+
 func TestStrictMCPErrorIsRedacted(t *testing.T) {
 	const token = "cred-secret-123"
+	const headerVal = "X-Trace-Private-Header-888"
+	const unauditedBody = "UNAUDITED-RESPONSE-BODY-PAYLOAD-999"
+	const unauditedRPC = "UNAUDITED-JSONRPC-INTERNAL-DETAIL-777"
 	t.Setenv("REVIEW_MCP_TOKEN", token)
+	t.Setenv("REVIEW_MCP_TRACE", headerVal)
+
+	mcpLogs := &captureLogger{}
+	prevMCPLogger := mcpclient.GetDefaultLogger()
+	mcpclient.SetDefaultLogger(mcpLogs)
+	defer mcpclient.SetDefaultLogger(prevMCPLogger)
+
+	trpcLogs := &captureLogger{}
+	prevDefault := trpclog.Default
+	prevCtxDefault := trpclog.ContextDefault
+	trpclog.Default = trpcLogs
+	trpclog.ContextDefault = trpcLogs
+	defer func() {
+		trpclog.Default = prevDefault
+		trpclog.ContextDefault = prevCtxDefault
+	}()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "you sent "+r.Header.Get("Authorization"), http.StatusUnauthorized)
+		switch r.URL.Path {
+		case "/rpc-err":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"token=%s header=%s detail=%s"}}`, token, r.Header.Get("X-Trace"), unauditedRPC)
+		default:
+			http.Error(w, "you sent "+r.Header.Get("Authorization")+" "+r.Header.Get("X-Trace")+" "+unauditedBody, http.StatusUnauthorized)
+		}
 	}))
 	defer srv.Close()
-	cfg := config.Default()
-	cfg.Journal.Enabled = false
-	cfg.Model.Generation.Stream = boolPtr(false)
-	cfg.MCP.Strict = true
-	cfg.MCP.Servers = []config.MCPServerConfig{{
-		Name: "remote", URL: srv.URL + "/mcp", Transport: "streamable",
-		Headers: map[string]string{"Authorization": "Bearer ${REVIEW_MCP_TOKEN}"},
-	}}
-	_, err := New(Options{Config: &cfg, Model: mockmodel.New("strict", mockmodel.Echo), DataDir: t.TempDir()})
-	if err == nil {
-		t.Fatal("expected strict MCP failure")
+
+	forbidden := []string{token, headerVal, unauditedBody, unauditedRPC}
+
+	cases := []struct {
+		name       string
+		transport  string
+		path       string
+		wantStage  mcp.Stage
+		wantReason mcp.Reason
+		wantHTTP   int
+	}{
+		{name: "streamable_401", transport: "streamable", path: "/mcp", wantStage: mcp.StageInitialize, wantReason: mcp.ReasonAuthFailed, wantHTTP: http.StatusUnauthorized},
+		{name: "sse_401", transport: "sse", path: "/sse", wantStage: mcp.StageInitialize, wantReason: mcp.ReasonAuthFailed, wantHTTP: http.StatusUnauthorized},
+		{name: "streamable_rpc_err", transport: "streamable", path: "/rpc-err", wantStage: mcp.StageInitialize, wantReason: mcp.ReasonUnknown, wantHTTP: 0},
 	}
-	if strings.Contains(err.Error(), token) {
-		t.Fatalf("strict error leaked the credential: %v", err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := config.Default()
+			cfg.Journal.Enabled = true
+			cfg.Journal.Path = filepath.Join(dir, "journal.ndjson")
+			cfg.Model.Generation.Stream = boolPtr(false)
+			cfg.MCP.Strict = true
+			cfg.MCP.Servers = []config.MCPServerConfig{{
+				Name: "remote", URL: srv.URL + tc.path, Transport: tc.transport,
+				Headers: map[string]string{
+					"Authorization": "Bearer ${REVIEW_MCP_TOKEN}",
+					"X-Trace":       "env:REVIEW_MCP_TRACE",
+				},
+			}}
+			_, err := New(Options{Config: &cfg, Model: mockmodel.New("strict", mockmodel.Echo), DataDir: dir})
+			if err == nil {
+				t.Fatal("expected strict MCP failure")
+			}
+			var se *mcp.StartupError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected *mcp.StartupError, got %T: %v", err, err)
+			}
+			if se.Server != "remote" || se.Transport != tc.transport || se.Stage != tc.wantStage || se.Reason != tc.wantReason || se.HTTPStatus != tc.wantHTTP {
+				t.Fatalf("unexpected startup error: %+v", se)
+			}
+			if se.Unwrap() != nil {
+				t.Fatalf("expected nil unwrap to avoid leaking upstream error chain, got %v", se.Unwrap())
+			}
+			assertNoSensitiveLeak(t, "strict err.Error()", err.Error(), forbidden...)
+			diagJSON, mErr := json.Marshal(se)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			assertNoSensitiveLeak(t, "StartupError JSON", string(diagJSON), forbidden...)
+
+			// Normal mode must share the exact same audited classification and stay leak-free.
+			cfg.MCP.Strict = false
+			normalDir := t.TempDir()
+			cfg.Journal.Path = filepath.Join(normalDir, "journal.ndjson")
+			rt, err := New(Options{Config: &cfg, Model: mockmodel.New("normal", mockmodel.Echo), DataDir: normalDir})
+			if err != nil {
+				t.Fatalf("normal mode failed: %v", err)
+			}
+			defer rt.Close()
+			statuses := rt.MCPStatus()
+			if len(statuses) != 1 {
+				t.Fatalf("expected 1 status, got %+v", statuses)
+			}
+			st := statuses[0]
+			if st.State != "failed" || st.Stage != se.Stage || st.Reason != se.Reason || st.HTTPStatus != se.HTTPStatus || st.Detail != se.Detail {
+				t.Fatalf("normal status %+v != strict error %+v", st, se)
+			}
+			stJSON, mErr := json.Marshal(st)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			assertNoSensitiveLeak(t, "MCPStatus JSON", string(stJSON), forbidden...)
+
+			if rawJournal, rErr := os.ReadFile(cfg.Journal.Path); rErr == nil {
+				assertNoSensitiveLeak(t, "journal", string(rawJournal), forbidden...)
+			}
+		})
 	}
+
+	assertNoSensitiveLeak(t, "trpc-mcp-go logger", mcpLogs.String(), forbidden...)
+	assertNoSensitiveLeak(t, "trpc-agent-go logger", trpcLogs.String(), forbidden...)
 
 	conflict := config.Default()
 	conflict.Journal.Enabled = false
@@ -351,16 +495,17 @@ func TestStrictMCPErrorIsRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	var detail string
+	var conflictStatus mcp.Status
 	for _, status := range rt.MCPStatus() {
 		if status.Name == "both" {
-			detail = status.Detail
+			conflictStatus = status
 		}
 	}
-	if !strings.Contains(detail, "credential_ref") {
-		t.Fatalf("detail %q", detail)
+	if conflictStatus.Stage != mcp.StageCredentials || conflictStatus.Reason != mcp.ReasonCredentialConflict {
+		t.Fatalf("conflict status classification wrong: %+v", conflictStatus)
 	}
-	if strings.Contains(detail, token) {
-		t.Fatalf("conflict detail leaked the token: %s", detail)
+	if !strings.Contains(conflictStatus.Detail, "credential_ref") {
+		t.Fatalf("detail %q", conflictStatus.Detail)
 	}
+	assertNoSensitiveLeak(t, "conflict detail", conflictStatus.Detail, forbidden...)
 }

@@ -64,6 +64,11 @@ type SubagentSpec struct {
 	ToolSets        []tool.ToolSet
 	RefreshToolSets bool
 	Subagents       []SubagentSpec
+	// SubagentConcurrency opts this subagent's direct read-only static subagents
+	// into bounded parallel execution via tRPC's WithEnableParallelTools and
+	// WithToolConcurrencyConfig. Zero value keeps tool execution serial.
+	// Limits apply per invocation of this subagent only.
+	SubagentConcurrency tool.ConcurrencyConfig
 }
 
 // Options configures a Runtime. Model, when set, replaces the configured
@@ -111,6 +116,12 @@ type Options struct {
 	// grape selected, and tools are classified by grape. A caller-built
 	// agent.Agent is not accepted here.
 	Subagents []SubagentSpec
+	// SubagentConcurrency opts the root agent's direct read-only static subagents
+	// into bounded parallel execution via tRPC's WithEnableParallelTools and
+	// WithToolConcurrencyConfig. Zero value keeps tool execution serial.
+	// Limits apply per invocation of the root agent; they do not enforce
+	// cross-subtree write exclusion or replace run-level budgets.
+	SubagentConcurrency tool.ConcurrencyConfig
 	// TrustedAgents are caller-built agents. Grape does not rebuild
 	// them, so their processor, executor, and tool kinds stay theirs.
 	// This is an explicit bypass, not the static subagent entry.
@@ -128,6 +139,9 @@ type Options struct {
 	// NestedReads are agent/tool pairs a nested caller may run as read.
 	// Privilege comes from this list, not from the tool's name or description.
 	NestedReads []NestedRead
+	// UsageRetention optionally bounds how long persisted usage ledger records
+	// are kept. Zero retains records until explicitly pruned or deleted.
+	UsageRetention time.Duration
 }
 
 // Runtime is a tRPC-backed agent.Runtime.
@@ -135,54 +149,58 @@ type Options struct {
 // It owns the SQLite session service it opens. Close releases that database
 // and the runner. A caller-supplied model is not closed.
 type Runtime struct {
-	mcpOp             sync.Mutex
-	mcpMu             sync.RWMutex
-	secretMu          sync.RWMutex
-	mcpVersion        uint64
-	lifetime          context.Context
-	cancelLifetime    context.CancelFunc
-	turnDB            *sql.DB
-	nativeDB          *sql.DB
-	registry          *infra.Registry
-	extraRoots        map[string]*coding.Directory
-	builtinGrants     map[string][]string
-	namedModels       map[string]bool
-	profileUnsafe     bool
-	artifacts         artifact.Service
-	cfg               config.Config
-	appName           string
-	runner            runner.Runner
-	sessions          *originSessionService
-	injectedModel     bool
-	disableExtensions bool
-	model             *countingModel
-	exec              *commandExecutor
-	tools             []tool.Tool
-	specs             []ToolSpec
-	skillRoots        []string
-	ruleText          string
-	ruleSources       []rules.Source
-	globalRules       string
-	hookRunner        *hooks.Runner
-	pluginHooks       []hooks.Spec
-	mcpServers        []mcp.Server
-	resolved          plugin.Resolved
-	definitions       []plugin.Definition
-	pluginTools       map[string][]tool.Tool
-	fixed             trpcagent.Agent
-	subagents         []SubagentSpec
-	trustedTools      []tool.Tool
-	evolution         evolution.Service
-	mcpSets           []tool.ToolSet
-	mcpStatus         []mcp.Status
-	decider           agent.Decider
-	grantedHooks      []hooks.Spec
-	reject            bool
-	journal           *journal.Writer
-	secrets           []string
-	maxField          int
-	instruction       string
-	nested            map[string]map[string]struct{}
+	mcpOp               sync.Mutex
+	mcpMu               sync.RWMutex
+	secretMu            sync.RWMutex
+	usageWriteMu        sync.Mutex
+	usageWriteErr       error
+	mcpVersion          uint64
+	lifetime            context.Context
+	cancelLifetime      context.CancelFunc
+	turnDB              *sql.DB
+	nativeDB            *sql.DB
+	registry            *infra.Registry
+	extraRoots          map[string]*coding.Directory
+	builtinGrants       map[string][]string
+	namedModels         map[string]bool
+	profileUnsafe       bool
+	artifacts           artifact.Service
+	cfg                 config.Config
+	appName             string
+	runner              runner.Runner
+	sessions            *originSessionService
+	injectedModel       bool
+	disableExtensions   bool
+	model               *countingModel
+	exec                *commandExecutor
+	tools               []tool.Tool
+	specs               []ToolSpec
+	skillRoots          []string
+	ruleText            string
+	ruleSources         []rules.Source
+	globalRules         string
+	hookRunner          *hooks.Runner
+	pluginHooks         []hooks.Spec
+	mcpServers          []mcp.Server
+	mcpGrants           mcp.GrantSet
+	resolved            plugin.Resolved
+	definitions         []plugin.Definition
+	pluginTools         map[string][]tool.Tool
+	fixed               trpcagent.Agent
+	subagents           []SubagentSpec
+	subagentConcurrency tool.ConcurrencyConfig
+	trustedTools        []tool.Tool
+	evolution           evolution.Service
+	mcpSets             []tool.ToolSet
+	mcpStatus           []mcp.Status
+	decider             agent.Decider
+	grantedHooks        []hooks.Spec
+	reject              bool
+	journal             *journal.Writer
+	secrets             []string
+	maxField            int
+	instruction         string
+	nested              map[string]map[string]struct{}
 
 	mu    sync.Mutex
 	locks map[sessionKey]*countedLock
@@ -225,6 +243,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if opts.Config != nil {
 		cfg = config.Normalize(*opts.Config)
 	}
+	if opts.UsageRetention < 0 {
+		return nil, agent.Invalid("usage_retention", errors.New("must be non-negative"))
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -250,19 +271,17 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Session.Path), 0o755); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "mkdir", err)
 	}
-	if opts.TurnCheckpoints || opts.ModelRegistry != nil {
-		f, e := os.OpenFile(cfg.Session.Path, os.O_CREATE|os.O_RDWR, 0600)
-		if e != nil {
-			return nil, e
-		}
-		e = f.Chmod(0600)
-		ce := f.Close()
-		if e != nil {
-			return nil, e
-		}
-		if ce != nil {
-			return nil, ce
-		}
+	f, e := os.OpenFile(cfg.Session.Path, os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return nil, e
+	}
+	e = f.Chmod(0600)
+	ce := f.Close()
+	if e != nil {
+		return nil, e
+	}
+	if ce != nil {
+		return nil, ce
 	}
 	instruction := opts.Instruction
 	if instruction == "" {
@@ -293,22 +312,23 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 		appName:           appName,
 		nativeDB:          db,
 
-		injectedModel: opts.Model != nil,
-		model:         initialModel(cfg, opts.Model),
-		exec:          newCommandExecutor(cfg, filepath.Join(os.TempDir(), "grape-core-sandbox"), dataDir, opts.Platform, opts.External),
-		tools:         append([]tool.Tool(nil), opts.Tools...),
-		specs:         append([]ToolSpec(nil), opts.ToolSpecs...),
-		decider:       opts.Decider,
-		grantedHooks:  append([]hooks.Spec(nil), opts.Hooks...),
-		reject:        opts.RejectConcurrentSession,
-		secrets:       secretValues(cfg),
-		maxField:      cfg.Journal.MaxFieldBytes,
-		instruction:   instruction,
-		locks:         map[sessionKey]*countedLock{},
-		holds:         map[sessionKey]*sessionHold{},
-		fixed:         opts.FixedAgent,
-		subagents:     cloneSpecs(opts.Subagents),
-		nested:        nestedReadIndex(opts.NestedReads),
+		injectedModel:       opts.Model != nil,
+		model:               initialModel(cfg, opts.Model),
+		exec:                newCommandExecutor(cfg, filepath.Join(os.TempDir(), "grape-core-sandbox"), dataDir, opts.Platform, opts.External),
+		tools:               append([]tool.Tool(nil), opts.Tools...),
+		specs:               append([]ToolSpec(nil), opts.ToolSpecs...),
+		decider:             opts.Decider,
+		grantedHooks:        append([]hooks.Spec(nil), opts.Hooks...),
+		reject:              opts.RejectConcurrentSession,
+		secrets:             secretValues(cfg),
+		maxField:            cfg.Journal.MaxFieldBytes,
+		instruction:         instruction,
+		locks:               map[sessionKey]*countedLock{},
+		holds:               map[sessionKey]*sessionHold{},
+		fixed:               opts.FixedAgent,
+		subagents:           cloneSpecs(opts.Subagents),
+		subagentConcurrency: cloneConcurrencyConfig(opts.SubagentConcurrency),
+		nested:              nestedReadIndex(opts.NestedReads),
 	}
 	defer func() {
 		if resultErr != nil {
@@ -319,25 +339,43 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 	sessOpts := []sqlitesession.ServiceOpt{
 		sqlitesession.WithEnableAsyncPersist(false),
 		sqlitesession.WithGetSessionHook(loadResponsesHistory),
-		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.indexAppendedEvent),
+		sqlitesession.WithAppendEventHook(observeResponsesWrite, rt.observeTaskInputWrite, rt.indexAppendedEvent),
 	}
 	if cfg.Session.EventLimit > 0 {
 		sessOpts = append(sessOpts, sqlitesession.WithSessionEventLimit(cfg.Session.EventLimit))
+	}
+	if cfg.Context.Summary.Enabled {
+		sessOpts = append(sessOpts,
+			sqlitesession.WithSummarizer(rt.newSessionSummarizer()),
+			sqlitesession.WithCascadeFullSessionSummary(false),
+			sqlitesession.WithAsyncSummaryNum(1),
+		)
 	}
 	sessions, err := sqlitesession.NewService(db, sessOpts...)
 	if err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "sqlite", err)
 	}
-	rt.sessions = &originSessionService{sessions}
-	if _, err := db.ExecContext(startup, initNativeSessions); err != nil {
+	rt.sessions = &originSessionService{Service: sessions}
+	if _, err := db.ExecContext(startup, initNativeSessions+";"+initTaskInputs+";"+initSessionSummaryGuard); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "native sessions", err)
 	}
 	if _, err := db.ExecContext(startup, initHistorySearch); err != nil {
 		return nil, agent.Wrap(agent.ErrSession, "history search", err)
 	}
+	if _, err := db.ExecContext(startup, initUsageLedgerStmt); err != nil {
+		return nil, agent.Wrap(agent.ErrUsageStorage, "init usage ledger", err)
+	}
+	if opts.UsageRetention > 0 {
+		if _, err := rt.pruneUsageDB(startup, time.Now().UTC().Add(-opts.UsageRetention)); err != nil {
+			return nil, err
+		}
+	}
 	rt.lifetime, rt.cancelLifetime = context.WithCancel(context.Background())
 	if opts.TurnCheckpoints {
 		if _, err := db.ExecContext(startup, initTurns+";"+initRecovery); err != nil {
+			return nil, err
+		}
+		if err := ensureFileChangeColumns(startup, db); err != nil {
 			return nil, err
 		}
 		rt.turnDB = db
@@ -347,6 +385,9 @@ func New(opts Options) (_ *Runtime, resultErr error) {
 		return nil, err
 	}
 	if err := rt.prepareSurface(opts.TrustedAgents); err != nil {
+		return nil, err
+	}
+	if err := rt.validateSubagentConcurrency(opts.FixedAgent); err != nil {
 		return nil, err
 	}
 	if cfg.Evolution.Enabled {
@@ -476,12 +517,26 @@ func (rt *Runtime) agentFactory(ctx context.Context, ro trpcagent.RunOptions) (t
 	if err != nil {
 		return nil, err
 	}
+	var mcpSets []tool.ToolSet
 	if sets, _ := ro.RuntimeState["grape_mcp_sets"].([]tool.ToolSet); len(sets) > 0 {
+		mcpSets = sets
 		opts = append(opts, llmagent.WithToolSets(sets))
 	}
 	if mode == string(agent.ModeGoal) {
 		retries := rt.cfg.Goal.MaxIterations
 		opts = append(opts, llmagent.WithExtensions(goal.New(goal.WithMaxRetries(retries))))
+	} else {
+		repo, _ := rt.skillRepository()
+		compiled, parallel, err := rt.compileConcurrencyConfig(ctx, rt.subagentConcurrency, rt.subagents, tools, mcpSets, repo != nil)
+		if err != nil {
+			return nil, err
+		}
+		if parallel {
+			opts = append(opts,
+				llmagent.WithEnableParallelTools(true),
+				llmagent.WithToolConcurrencyConfig(compiled),
+			)
+		}
 	}
 	// Spec subagents are tRPC AgentTools. WithSubAgents would also
 	// register transfer_to_agent, which this runtime does not expose.
@@ -503,6 +558,7 @@ func (rt *Runtime) executionOptions(ws, instruction string, mdl model.Model, too
 		llmagent.WithInstruction(instruction),
 		llmagent.WithGenerationConfig(generationConfig(rt.cfg)),
 		llmagent.WithMaxHistoryRuns(rt.cfg.Context.MaxHistoryMessages),
+		llmagent.WithAddSessionSummary(rt.cfg.Context.Summary.Enabled),
 		llmagent.WithEnableContextCompaction(rt.cfg.Context.Compaction),
 		llmagent.WithContextCompactionOversizedToolResultMaxTokens(rt.cfg.Context.OversizedToolResultTokens),
 		// The framework default executes fenced code blocks without the
@@ -555,8 +611,10 @@ func (rt *Runtime) buildSubagent(spec SubagentSpec, ws string) (tool.Tool, error
 		tools = append(tools, nested)
 	}
 	pinned := spec.Model
-	if pinned != nil && rt.registry != nil {
-		pinned = &countingModel{inner: pinned}
+	if pinned != nil {
+		if _, ok := pinned.(*countingModel); !ok {
+			pinned = &countingModel{inner: pinned}
+		}
 	}
 	opts, err := rt.executionOptions(ws, spec.Instruction, pinned, tools, true)
 	if err != nil {
@@ -567,6 +625,17 @@ func (rt *Runtime) buildSubagent(spec SubagentSpec, ws string) (tool.Tool, error
 	}
 	if spec.RefreshToolSets {
 		opts = append(opts, llmagent.WithRefreshToolSetsOnRun(true))
+	}
+	repo, _ := rt.skillRepository()
+	compiled, parallel, err := rt.compileConcurrencyConfig(context.Background(), spec.SubagentConcurrency, spec.Subagents, tools, nil, repo != nil)
+	if err != nil {
+		return nil, err
+	}
+	if parallel {
+		opts = append(opts,
+			llmagent.WithEnableParallelTools(true),
+			llmagent.WithToolConcurrencyConfig(compiled),
+		)
 	}
 	mdl := spec.Model
 	if mdl == nil {
@@ -661,6 +730,7 @@ func cloneSpecs(in []SubagentSpec) []SubagentSpec {
 		spec.ToolSpecs = append([]ToolSpec(nil), spec.ToolSpecs...)
 		spec.ToolSets = append([]tool.ToolSet(nil), spec.ToolSets...)
 		spec.Subagents = cloneSpecs(spec.Subagents)
+		spec.SubagentConcurrency = cloneConcurrencyConfig(spec.SubagentConcurrency)
 		out[i] = spec
 	}
 	return out
@@ -853,6 +923,8 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	runCtx, cancel := context.WithCancel(ctx)
 	st := newRunState(runID, req.SessionID, req.Mode)
 	st.user = req.UserID
+	st.taskID, _ = ctx.Value(hostedTaskKey{}).(string)
+	st.taskCapture, _ = ctx.Value(hostedTaskCaptureKey{}).(*taskInputCapture)
 	nativeOwner := nativeModelOwner(selected)
 	st.native = nativeOwner != ""
 	st.nativeEventLimit = rt.cfg.Session.EventLimit
@@ -864,6 +936,7 @@ func (rt *Runtime) Start(ctx context.Context, req agent.RunRequest) (agent.RunHa
 	if key != "" {
 		st.secrets = append(append([]string(nil), st.secrets...), key)
 	}
+	st.maxField = rt.maxField
 	st.permission = req.Permission
 	st.requireApproval = req.RequireApproval
 	st.compaction = rt.cfg.Context.Compaction
@@ -994,6 +1067,7 @@ func (rt *Runtime) forward(ctx context.Context, req agent.RunRequest, runID stri
 	defer rt.finishSession(req.UserID, req.SessionID, runID, st, unlock)
 	defer out.close()
 	conv := newConverter(runID, req.SessionID, rt.maxField, st.secrets)
+	conv.state = st
 	conv.schema = st.outputSchema
 	conv.outputAuthor = rootAgentName
 	if req.AgentID != "" {
@@ -1478,6 +1552,9 @@ func (rt *Runtime) DeleteSession(ctx context.Context, userID, sessionID string) 
 	}
 	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_native_sessions WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete native session", err)
+	}
+	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_task_inputs WHERE "+nativeSessionScope, rt.appName, userID, sessionID); err != nil {
+		return agent.Wrap(agent.ErrSession, "delete task inputs", err)
 	}
 	if _, err := rt.nativeDB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM grape_history_search_fts WHERE docid IN (SELECT id FROM session_events WHERE "+nativeSessionScope+")", rt.appName, userID, sessionID); err != nil {
 		return agent.Wrap(agent.ErrSession, "delete search index", err)

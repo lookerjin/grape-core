@@ -139,6 +139,9 @@ func (rt *Runtime) consumeToolCall(ctx context.Context) error {
 	if rt == nil || st == nil {
 		return nil
 	}
+	if st.runBudgetExhausted() {
+		return trpcagent.NewStopError("run budget exceeded")
+	}
 	limit := positiveLimit(rt.cfg.Context.MaxToolCalls)
 	if st.reserveToolCall(limit) {
 		return nil

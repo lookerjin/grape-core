@@ -64,6 +64,9 @@ type Record struct {
 type Resolved struct {
 	Plugins    []Record
 	Components []Component
+	// Statuses lists every discovered component across installed plugins with
+	// its stable identifier, effective enabled state, and inactive reason.
+	Statuses []ComponentStatus
 	// Deprecated: retained for source compatibility.
 	DiscoveryOnly []Kind
 }
@@ -91,29 +94,34 @@ func NewManager(root string) (*Manager, error) {
 func (m *Manager) Root() string { return m.root }
 
 // InstallLocal copies a directory bundle into the manager root.
+// It rejects installing over an already installed plugin name.
 func (m *Manager) InstallLocal(src string) (*Record, error) {
-	return m.installSource(src, "")
+	change, err := m.PrepareInstallLocal(src, StageOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer change.Discard()
+	if _, err := change.Commit(); err != nil {
+		return nil, err
+	}
+	rec, _ := change.Record()
+	return &rec, nil
 }
 
-// UpdateLocal replaces an installed bundle from a directory.
-// A failure while copying or validating leaves the previous install in place.
+// UpdateLocal replaces an installed, disabled bundle from a directory.
+// A failure while copying, validating, or committing leaves the previous
+// install in place. A successful update remains disabled and requires Enable.
 func (m *Manager) UpdateLocal(src string) (*Record, error) {
-	return m.installSource(src, "")
-}
-
-func (m *Manager) installSource(src, revision string) (*Record, error) {
-	abs, err := filepath.Abs(src)
+	change, err := m.PrepareUpdateLocal("", src, StageOptions{})
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
+	defer change.Discard()
+	if _, err := change.Commit(); err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("plugin source is not a directory")
-	}
-	return m.installTree(abs, abs, revision)
+	rec, _ := change.Record()
+	return &rec, nil
 }
 
 // List returns installed records sorted by name.
@@ -177,135 +185,19 @@ func (m *Manager) Uninstall(name string) error {
 
 // Resolve returns enabled plugins. policy is error, earliest, or latest.
 func Resolve(records []Record, policy string) (Resolved, error) {
-	if policy == "" {
-		policy = "error"
-	}
-	var enabled []Record
-	for _, rec := range records {
-		if rec.Enabled {
-			enabled = append(enabled, rec)
-		}
-	}
-	sort.Slice(enabled, func(i, j int) bool { return enabled[i].Name < enabled[j].Name })
-	seen := map[string]Component{}
-	var components []Component
-	for _, rec := range enabled {
-		comps := append([]Component(nil), rec.Components...)
-		sort.Slice(comps, func(i, j int) bool {
-			if comps[i].Kind == comps[j].Kind {
-				return comps[i].Name < comps[j].Name
-			}
-			return comps[i].Kind < comps[j].Kind
-		})
-		for _, comp := range comps {
-			comp.Plugin = rec.Name
-			key := string(comp.Kind) + "\x00" + comp.Name
-			prev, ok := seen[key]
-			if !ok {
-				seen[key] = comp
-				components = append(components, comp)
-				continue
-			}
-			switch policy {
-			case "error":
-				return Resolved{}, fmt.Errorf("%w: %s %s from %s and %s", ErrConflict, comp.Kind, comp.Name, prev.Path, comp.Path)
-			case "earliest":
-				continue
-			case "latest":
-				seen[key] = comp
-				for i := range components {
-					if string(components[i].Kind)+"\x00"+components[i].Name == key {
-						components[i] = comp
-					}
-				}
-			default:
-				return Resolved{}, fmt.Errorf("unknown conflict policy %q", policy)
-			}
-		}
-	}
-	sort.Slice(components, func(i, j int) bool {
-		if components[i].Kind == components[j].Kind {
-			return components[i].Name < components[j].Name
-		}
-		return components[i].Kind < components[j].Kind
-	})
-	return Resolved{
-		Plugins:    enabled,
-		Components: components,
-	}, nil
+	return ResolveWithOptions(records, ResolveOptions{Policy: policy})
 }
 
 func (m *Manager) installTree(src, sourceLabel, revision string) (*Record, error) {
-	staging, err := os.MkdirTemp(m.root, ".staging-")
+	change, err := m.prepareTree(stageInstall, "", src, sourceLabel, revision, StageOptions{})
 	if err != nil {
 		return nil, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(staging)
-		}
-	}()
-	if err := copyTree(src, staging); err != nil {
+	defer change.Discard()
+	if _, err := change.Commit(); err != nil {
 		return nil, err
 	}
-	manifest, err := ReadManifest(staging)
-	if err != nil {
-		return nil, err
-	}
-	components, err := Discover(staging)
-	if err != nil {
-		return nil, err
-	}
-	sum, err := fingerprint(staging)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := m.lockWrites()
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	state, err := m.load()
-	if err != nil {
-		return nil, err
-	}
-	final := filepath.Join(m.root, manifest.Name)
-	backup := final + ".bak"
-	_ = os.RemoveAll(backup)
-	hadFinal := false
-	if _, err := os.Stat(final); err == nil {
-		hadFinal = true
-		if err := os.Rename(final, backup); err != nil {
-			return nil, err
-		}
-	}
-	restore := func() error {
-		if hadFinal {
-			return os.Rename(backup, final)
-		}
-		return nil
-	}
-	if err := os.Rename(staging, final); err != nil {
-		return nil, errors.Join(err, restore())
-	}
-	committed = true
-	rec := Record{
-		Name:        manifest.Name,
-		Version:     manifest.Version,
-		Description: manifest.Description,
-		Source:      sourceLabel,
-		Revision:    revision,
-		Fingerprint: sum,
-		Enabled:     state[manifest.Name].Enabled,
-		Components:  rewritePaths(components, staging, final),
-		InstalledAt: time.Now().UTC(),
-	}
-	state[rec.Name] = rec
-	if err := m.store(state); err != nil {
-		return nil, errors.Join(err, os.RemoveAll(final), restore())
-	}
-	_ = os.RemoveAll(backup)
+	rec, _ := change.Record()
 	return &rec, nil
 }
 
@@ -341,6 +233,11 @@ func (m *Manager) load() (map[string]Record, error) {
 }
 
 func (m *Manager) store(state map[string]Record) error {
+	if failStore != nil {
+		if err := failStore(m.statePath()); err != nil {
+			return err
+		}
+	}
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -349,7 +246,11 @@ func (m *Manager) store(state map[string]Record) error {
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.statePath())
+	if err := os.Rename(tmp, m.statePath()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ReadManifest reads .claude-plugin/plugin.json.
@@ -557,10 +458,28 @@ func copyFile(src, dst string, mode os.FileMode) error {
 }
 
 func fingerprint(root string) (string, error) {
+	return fingerprintDir(root, false)
+}
+
+func fingerprintStrict(root string) (string, error) {
+	return fingerprintDir(root, true)
+}
+
+func fingerprintDir(root string, rejectSymlinks bool) (string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return err
+		}
+		if rejectSymlinks && d.Type()&os.ModeSymlink != 0 {
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				rel = path
+			}
+			return fmt.Errorf("symlink %s is not allowed in staged bundle", rel)
+		}
+		if d.IsDir() {
+			return nil
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {

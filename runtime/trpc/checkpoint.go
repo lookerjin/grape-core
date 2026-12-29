@@ -203,7 +203,23 @@ func (rt *Runtime) ForkSession(ctx context.Context, user, id, run string) (strin
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,state,parent_session,parent_run) VALUES(?,?,?,?,?,?,?)`, sid, run, last[0], last[1], raw, id, run)
+	var lastFile int64
+	if b.fileID > 0 {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO grape_file_changes(state_id,run,root,path,source,before,after,expected,status)
+			SELECT ?,c.run,c.root,c.path,c.source,c.before,c.after,c.expected,c.status FROM grape_file_changes c JOIN session_states s ON s.id=c.state_id WHERE s.`+sessionScope+` AND c.id<=? ORDER BY c.id`,
+			sid, rt.appName, user, id, b.fileID); err != nil {
+			return "", err
+		}
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM grape_file_changes WHERE state_id=?`, sid).Scan(&lastFile); err != nil {
+			return "", err
+		}
+	}
+	if b.eventID > 0 {
+		if err := rt.copyCoveredSummariesTx(ctx, tx, user, id, dest, b.eventID); err != nil {
+			return "", err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO grape_turns(state_id,run_id,last_event,last_track,last_file,state,parent_session,parent_run) VALUES(?,?,?,?,?,?,?,?)`, sid, run, last[0], last[1], lastFile, raw, id, run)
 	if err != nil {
 		return "", err
 	}

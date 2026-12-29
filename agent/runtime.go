@@ -83,6 +83,34 @@ type SessionInfo struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
+// MaxSessionPageLimit bounds the maximum page size accepted by
+// SessionPageLister methods.
+const MaxSessionPageLimit = 1000
+
+// SessionListOptions controls bounded session metadata pagination.
+// Limit must be between 1 and MaxSessionPageLimit. Cursor is an opaque token
+// returned by a previous SessionPage.NextCursor; empty starts from the first
+// page.
+type SessionListOptions struct {
+	Limit  int    `json:"limit"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// SessionPage is one bounded page of session metadata ordered by updated_at
+// descending, then session ID descending.
+type SessionPage struct {
+	Sessions   []SessionInfo `json:"sessions"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+	HasMore    bool          `json:"has_more"`
+}
+
+// SessionPageLister is an optional read-only capability of a Runtime for
+// bounded paginated session metadata listing.
+type SessionPageLister interface {
+	ListSessionsPage(ctx context.Context, userID string, opts SessionListOptions) (SessionPage, error)
+	ListForegroundSessionsPage(ctx context.Context, userID string, opts SessionListOptions) (SessionPage, error)
+}
+
 // SessionRelease names the session to unlock and whether a tool may still
 // be running. AcceptConcurrentTools is not safe recovery: the next run can
 // overlap a tool or child that has not finished.
@@ -96,6 +124,22 @@ type SessionRelease struct {
 // ErrTaskNotOwned means the task has no active handle on the requested host.
 var ErrTaskNotOwned = errors.New("task is no longer active here or is owned by another process")
 
+// ErrTaskNotFound reports that no task exists in the caller's app and user scope.
+var ErrTaskNotFound = errors.New("task not found")
+
+// ErrTaskActive reports that a task is still running and cannot be retried yet.
+var ErrTaskActive = errors.New("task is still active")
+
+// ErrTaskRetryConflict reports that a retry request ID was already used for a
+// different source task or different retry parameters in the same scope.
+var ErrTaskRetryConflict = errors.New("task retry conflict")
+
+// ErrTaskInputUnavailable reports that a task's original input cannot be
+// verified or reconstructed (for example, it was not persisted before failure,
+// its session or event was deleted or rewound, an attachment is invalid, or
+// its owning model connection is no longer in scope).
+var ErrTaskInputUnavailable = errors.New("task input unavailable")
+
 // TaskInterrupted is the error stored when a task was still running at
 // process restart. Compare this value; do not match the text by hand.
 const TaskInterrupted = "interrupted by previous runtime restart"
@@ -103,15 +147,67 @@ const TaskInterrupted = "interrupted by previous runtime restart"
 // Task is a background task whose lifetime is owned by a TaskHost, not by
 // the caller context that requested it.
 type Task struct {
-	AppName   string    `json:"app_name,omitempty"`
-	ID        string    `json:"id"`
-	SessionID string    `json:"session_id"`
-	UserID    string    `json:"user_id"`
-	Status    string    `json:"status"`
-	RunID     string    `json:"run_id,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	AppName      string    `json:"app_name,omitempty"`
+	ID           string    `json:"id"`
+	SessionID    string    `json:"session_id"`
+	UserID       string    `json:"user_id"`
+	Status       string    `json:"status"`
+	RunID        string    `json:"run_id,omitempty"`
+	InputEventID string    `json:"input_event_id,omitempty"`
+	RetryOf      string    `json:"retry_of,omitempty"`
+	RetryKey     string    `json:"retry_key,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// TaskRetryRequest requests one explicit, idempotent retry of a non-active
+// background task. RequestID deduplicates retry submissions within the same
+// app and user scope; reusing RequestID for a different TaskID or different
+// retry parameters returns ErrTaskRetryConflict. Submission idempotency does
+// not guarantee external side effects execute only once.
+type TaskRetryRequest struct {
+	UserID          string            `json:"user_id"`
+	TaskID          string            `json:"task_id"`
+	RequestID       string            `json:"request_id"`
+	Permission      string            `json:"permission,omitempty"`
+	RequireApproval bool              `json:"require_approval,omitempty"`
+	ModelRef        *ModelRef         `json:"model_ref,omitempty"`
+	ModelName       string            `json:"model_name,omitempty"`
+	Reasoning       *ReasoningOptions `json:"reasoning,omitempty"`
+}
+
+// TaskRetryResult reports the outcome of an explicit idempotent retry.
+// Deduplicated is true when an earlier submission with the same scope and
+// RequestID had already created Task.
+type TaskRetryResult struct {
+	Task         Task `json:"task"`
+	Deduplicated bool `json:"deduplicated"`
+}
+
+// TaskInput is the verified original request submitted for a background task.
+// Attachments carry scoped references to the original persisted user event
+// rather than duplicating bytes; callers read attachment bytes or provider file
+// IDs via ReadAttachment. Past tool approvals are never recorded or carried
+// forward.
+type TaskInput struct {
+	AppName         string            `json:"app_name,omitempty"`
+	TaskID          string            `json:"task_id"`
+	RunID           string            `json:"run_id,omitempty"`
+	InputEventID    string            `json:"input_event_id"`
+	UserID          string            `json:"user_id"`
+	SessionID       string            `json:"session_id"`
+	Workspace       string            `json:"workspace,omitempty"`
+	Message         string            `json:"message"`
+	Attachments     []AttachmentInfo  `json:"attachments,omitempty"`
+	Mode            Mode              `json:"mode,omitempty"`
+	AgentID         string            `json:"agent_id,omitempty"`
+	ModelRef        *ModelRef         `json:"model_ref,omitempty"`
+	ModelName       string            `json:"model_name,omitempty"`
+	Reasoning       *ReasoningOptions `json:"reasoning,omitempty"`
+	Output          *OutputSchema     `json:"output,omitempty"`
+	Permission      string            `json:"permission,omitempty"`
+	RequireApproval bool              `json:"require_approval,omitempty"`
 }
 
 // SessionHistoryReader is an optional read-only capability of a Runtime.
@@ -119,6 +215,50 @@ type Task struct {
 // Zero uses the session service's configured limit.
 type SessionHistoryReader interface {
 	SessionHistory(ctx context.Context, userID, sessionID string, eventLimit int) ([]HistoryMessage, error)
+}
+
+// HistoryDirection selects the traversal direction for paginated session history.
+type HistoryDirection string
+
+const (
+	// HistoryDirectionBefore reads events older than the cursor/anchor, or the
+	// newest page when neither Cursor nor AnchorEventID is set.
+	HistoryDirectionBefore HistoryDirection = "before"
+	// HistoryDirectionAfter reads events newer than the cursor/anchor, or the
+	// oldest page when neither Cursor nor AnchorEventID is set.
+	HistoryDirectionAfter HistoryDirection = "after"
+)
+
+// MaxHistoryPageLimit bounds the maximum persisted-event page size accepted by
+// SessionHistoryPager methods.
+const MaxHistoryPageLimit = 1000
+
+// HistoryPageOptions controls bounded bidirectional session history reading.
+// Limit bounds the number of persisted events read for one page (1 to
+// MaxHistoryPageLimit); each persisted event may project to zero, one, or
+// multiple HistoryMessage values. Direction defaults to HistoryDirectionBefore
+// when empty. Specify at most one of Cursor or AnchorEventID.
+type HistoryPageOptions struct {
+	Direction     HistoryDirection `json:"direction,omitempty"`
+	Limit         int              `json:"limit"`
+	Cursor        string           `json:"cursor,omitempty"`
+	AnchorEventID string           `json:"anchor_event_id,omitempty"`
+}
+
+// HistoryPage is one bounded page of projected session history in chronological
+// order (oldest to newest within the page).
+type HistoryPage struct {
+	Messages     []HistoryMessage `json:"messages"`
+	BeforeCursor string           `json:"before_cursor,omitempty"`
+	AfterCursor  string           `json:"after_cursor,omitempty"`
+	HasBefore    bool             `json:"has_before"`
+	HasAfter     bool             `json:"has_after"`
+}
+
+// SessionHistoryPager is an optional read-only capability of a Runtime for
+// bounded bidirectional session history traversal.
+type SessionHistoryPager interface {
+	SessionHistoryPage(ctx context.Context, userID, sessionID string, opts HistoryPageOptions) (HistoryPage, error)
 }
 
 // MaxSessionSearchLimit bounds the maximum results returned per search page.
@@ -177,6 +317,9 @@ type HistoryMessage struct {
 	Text        string            `json:"text,omitempty"`
 	ToolID      string            `json:"tool_id,omitempty"`
 	ToolName    string            `json:"tool_name,omitempty"`
+	ToolStatus  string            `json:"tool_status,omitempty"`
+	ToolIsError *bool             `json:"tool_is_error,omitempty"`
+	ToolError   string            `json:"tool_error,omitempty"`
 	ToolCalls   []HistoryToolCall `json:"tool_calls,omitempty"`
 }
 
@@ -218,6 +361,37 @@ type SideAnswer struct {
 	Checkpoint string
 	Text       string
 	Usage      *Usage
+}
+
+// FileChangeStatus values report the persisted execution outcome of one
+// managed file write recorded in a Run.
+const (
+	FileChangeStatusApplied  = "applied"
+	FileChangeStatusFailed   = "failed"
+	FileChangeStatusPending  = "pending"
+	FileChangeStatusRestored = "restored"
+)
+
+// RunFileChange describes one recorded managed file write (save_file or
+// replace_content) within a Run, in execution order. Legacy records written
+// before after-image capture have HasAfter false and an empty Source.
+type RunFileChange struct {
+	Sequence     int64  `json:"sequence"`
+	RunID        string `json:"run_id"`
+	Root         string `json:"root"`
+	Path         string `json:"path"`
+	Source       string `json:"source,omitempty"`
+	BeforeDigest string `json:"before_digest"`
+	AfterDigest  string `json:"after_digest"`
+	Status       string `json:"status"`
+	HasAfter     bool   `json:"has_after"`
+}
+
+// RunFileChanges is the read-only list of managed file writes recorded for one Run.
+type RunFileChanges struct {
+	RunID         string          `json:"run_id"`
+	TrackingScope []string        `json:"tracking_scope"`
+	Changes       []RunFileChange `json:"changes,omitempty"`
 }
 
 // FileRestorePlan is bound to the session, checkpoint, change history and observed file versions.
