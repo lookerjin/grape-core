@@ -131,6 +131,9 @@ type HistoryMessage struct {
 	Text        string            `json:"text,omitempty"`
 	ToolID      string            `json:"tool_id,omitempty"`
 	ToolName    string            `json:"tool_name,omitempty"`
+	ToolStatus  string            `json:"tool_status,omitempty"`
+	ToolIsError *bool             `json:"tool_is_error,omitempty"`
+	ToolError   string            `json:"tool_error,omitempty"`
 	ToolCalls   []HistoryToolCall `json:"tool_calls,omitempty"`
 }
 

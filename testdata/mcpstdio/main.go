@@ -5,14 +5,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"os"
+	"time"
 
 	mcp "trpc.group/trpc-go/trpc-mcp-go"
 )
 
 type echoIn struct {
-	Message string `json:"message" jsonschema:"required,description=Text to echo"`
+	Message        string `json:"message" jsonschema:"required,description=Text to echo"`
+	IsError        bool   `json:"is_error,omitempty" jsonschema:"description=Return MCP CallToolResult with isError=true"`
+	Empty          bool   `json:"empty,omitempty" jsonschema:"description=Return empty content slice"`
+	TransportError bool   `json:"transport_error,omitempty" jsonschema:"description=Return a JSON-RPC protocol error"`
+	Exit           bool   `json:"exit,omitempty" jsonschema:"description=Exit the server process before replying"`
+	DelayMS        int    `json:"delay_ms,omitempty" jsonschema:"description=Sleep milliseconds before replying"`
 }
 
 type echoOut struct {
@@ -24,9 +31,47 @@ func main() {
 	server := mcp.NewStdioServer("grape-echo", "1.0.0")
 	server.RegisterTool(
 		mcp.NewTool("echo", mcp.WithDescription("Echo a message"), mcp.WithInputStruct[echoIn]()),
-		mcp.NewTypedToolHandler(func(ctx context.Context, req *mcp.CallToolRequest, in echoIn) (echoOut, error) {
-			return echoOut{Text: "echo:" + in.Message + " env:" + os.Getenv("FAKE_API_KEY")}, nil
-		}),
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			rawArgs, err := json.Marshal(req.Params.Arguments)
+			if err != nil {
+				return nil, err
+			}
+			var in echoIn
+			if err := json.Unmarshal(rawArgs, &in); err != nil {
+				return nil, err
+			}
+			if in.DelayMS > 0 {
+				timer := time.NewTimer(time.Duration(in.DelayMS) * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			if in.Exit {
+				os.Exit(1)
+			}
+			if in.TransportError {
+				return nil, context.DeadlineExceeded
+			}
+			if in.Empty {
+				return &mcp.CallToolResult{
+					Content: []mcp.Content{},
+					IsError: in.IsError,
+				}, nil
+			}
+			out := echoOut{Text: "echo:" + in.Message + " env:" + os.Getenv("FAKE_API_KEY")}
+			text, err := json.Marshal(out)
+			if err != nil {
+				return nil, err
+			}
+			return &mcp.CallToolResult{
+				Content:           []mcp.Content{mcp.NewTextContent(string(text))},
+				StructuredContent: out,
+				IsError:           in.IsError,
+			}, nil
+		},
 	)
 	if err := server.Start(); err != nil {
 		log.Fatal(err)
