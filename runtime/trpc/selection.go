@@ -113,7 +113,7 @@ func (rt *Runtime) selectModel(ctx context.Context, q agent.RunRequest) (model.M
 	if chatGPT {
 		caps = chatGPTCapabilities(caps)
 	}
-	return &countingModel{inner: m, owner: b.Ref.ConnectionID, shared: &rt.model.calls, caps: &caps, nativeOwner: nativeOwner, chatGPT: chatGPT}, caps, k, nil
+	return &countingModel{inner: m, owner: b.Ref.ConnectionID, shared: &rt.model.calls, caps: &caps, nativeOwner: nativeOwner, chatGPT: chatGPT, binding: &b}, caps, k, nil
 }
 func splitFileID(raw string) (owner, id string) {
 	if tail, ok := strings.CutPrefix(raw, "grape-file/"); ok {

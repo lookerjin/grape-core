@@ -91,6 +91,7 @@ type chatGPTFixture struct {
 	onRefresh        func(w http.ResponseWriter, q *http.Request) bool
 	onDiscovery      func(w http.ResponseWriter, q *http.Request) bool
 	onRevoke         func(w http.ResponseWriter, q *http.Request) bool
+	onModels         func(w http.ResponseWriter, q *http.Request) bool
 	lastRevokedToken atomic.Value
 }
 
@@ -243,6 +244,9 @@ func (f *chatGPTFixture) serve(w http.ResponseWriter, q *http.Request) {
 		}
 		if _, ok := f.activeAccess.Load(token); !ok {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if f.onModels != nil && f.onModels(w, q) {
 			return
 		}
 		fmt.Fprint(w, `{"models":[{"slug":"fixture-model","display_name":"Fixture Model","visibility":"list"}]}`)

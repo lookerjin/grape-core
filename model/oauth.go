@@ -143,6 +143,8 @@ func (r *Registry) saveLogin(ctx context.Context, p OAuthProvider, label, nonce 
 	if errors.Is(err, ErrNotConfigured) {
 		c = Connection{ID: uuid.NewString(), Provider: p.provider, Label: label, Method: "oauth"}
 		_, err = tx.ExecContext(ctx, `INSERT INTO model_connections(app,user,id,label,provider,endpoint,protocol,method,env,registration,subject) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.scope.App, r.scope.User, c.ID, label, p.provider.ID, p.provider.Endpoint, p.provider.Protocol, "oauth", "", p.registration(), identity.Sub)
+	} else if err == nil {
+		_, err = tx.ExecContext(ctx, "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID)
 	}
 	if err != nil {
 		return Connection{}, err
@@ -166,37 +168,44 @@ func hasScope(s, want string) bool {
 
 // Serialize token reads, refresh and secret replacement across registries sharing the metadata database.
 func (r *Registry) accessToken(ctx context.Context, c Connection) (string, error) {
+	token, _, err := r.accessTokenWithOwner(ctx, c)
+	return token, err
+}
+
+func (r *Registry) accessTokenWithOwner(ctx context.Context, c Connection) (string, string, error) {
 	p, ok := r.oauth[c.Provider.ID]
 	if !ok || p.provider != c.Provider {
-		return "", ErrReauth
+		return "", "", ErrReauth
 	}
 	tx, e := r.db.BeginTx(ctx, nil)
 	if e != nil {
-		return "", e
+		return "", "", e
 	}
 	defer tx.Rollback()
 	var disabled bool
-	if e = tx.QueryRowContext(ctx, "SELECT disabled FROM model_connections WHERE id=? AND app=? AND user=?", c.ID, r.scope.App, r.scope.User).Scan(&disabled); e != nil || disabled {
-		return "", ErrReauth
+	var subject string
+	if e = tx.QueryRowContext(ctx, "SELECT disabled,subject FROM model_connections WHERE id=? AND app=? AND user=?", c.ID, r.scope.App, r.scope.User).Scan(&disabled, &subject); e != nil || disabled {
+		return "", "", ErrReauth
 	}
 	key := r.secretID(c.ID)
 	raw, e := r.store.Get(key)
 	if e != nil {
-		return "", ErrCredentialUnavailable
+		return "", "", ErrCredentialUnavailable
 	}
 	var cred credential
 	if json.Unmarshal([]byte(raw), &cred) != nil || cred.Registration != p.registration() || cred.Reauth || cred.Token == nil {
-		return "", ErrReauth
+		return "", "", ErrReauth
 	}
+	owner := r.hashCatalogIdentity("", "oauth", c, cred.Registration, subject)
 	if cred.Token.Valid() {
-		return cred.Token.AccessToken, nil
+		return cred.Token.AccessToken, owner, nil
 	}
 	if cred.Token.RefreshToken == "" {
-		return "", ErrReauth
+		return "", "", ErrReauth
 	}
 	next, e := p.config.TokenSource(authContext(ctx), cred.Token).Token()
 	if e != nil && !errors.Is(oauthError(ctx, e), ErrReauth) {
-		return "", oauthError(ctx, e)
+		return "", "", oauthError(ctx, e)
 	}
 	valid := next != nil && next.AccessToken != "" && strings.EqualFold(next.Type(), "Bearer")
 	if valid {
@@ -208,16 +217,20 @@ func (r *Registry) accessToken(ctx context.Context, c Connection) (string, error
 		cred.Token = nil
 		b, _ := json.Marshal(cred)
 		if r.store.Set(key, string(b)) != nil {
-			return "", ErrCredentialUnavailable
+			return "", "", ErrCredentialUnavailable
 		}
-		return "", ErrReauth
+		if _, delErr := tx.ExecContext(context.Background(), "DELETE FROM model_catalog_snapshots WHERE connection=?", c.ID); delErr == nil {
+			_, _ = tx.ExecContext(context.Background(), "DELETE FROM model_observations WHERE connection=?", c.ID)
+			_ = tx.Commit()
+		}
+		return "", "", ErrReauth
 	}
 	cred.Token = next
 	b, e := json.Marshal(cred)
 	if e != nil || r.store.Set(key, string(b)) != nil {
-		return "", ErrCredentialUnavailable
+		return "", "", ErrCredentialUnavailable
 	}
-	return next.AccessToken, nil
+	return next.AccessToken, owner, nil
 }
 
 type Challenge struct {

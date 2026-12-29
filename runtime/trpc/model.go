@@ -29,6 +29,7 @@ type countingModel struct {
 	shared      *atomic.Int64
 	nativeOwner string
 	chatGPT     bool
+	binding     *infra.Binding
 }
 
 func (m *countingModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
